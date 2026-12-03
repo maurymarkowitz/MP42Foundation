@@ -796,6 +796,25 @@
 
     MP4TagsFree(tags);
 
+    for (NSString *metadataKey in @[MP42MetadataKeyIMDB, MP42MetadataKeyTMDB, MP42MetadataKeyTVDB]) {
+        MP4ItmfItemList *freeformItems = MP4ItmfGetItemsByMeaning(sourceHandle, "com.apple.iTunes", metadataKey.UTF8String);
+        if (freeformItems) {
+            for (uint32_t i = 0; i < freeformItems->size; i++) {
+                MP4ItmfItem *item = &freeformItems->elements[i];
+                for (uint32_t j = 0; j < item->dataList.size; j++) {
+                    MP4ItmfData *data = &item->dataList.elements[j];
+                    NSString *value = [[NSString alloc] initWithBytes:data->value
+                                                               length:data->valueSize
+                                                             encoding:NSUTF8StringEncoding];
+                    if (value.length) {
+                        [self addMetadataItemWithString:value identifier:metadataKey];
+                    }
+                }
+            }
+            MP4ItmfItemListFree(freeformItems);
+        }
+    }
+
     // read the remaining iTMF items
     MP4ItmfItemList *list = MP4ItmfGetItemsByMeaning(sourceHandle, "com.apple.iTunes", "iTunEXTC");
     if (list) {
@@ -1448,6 +1467,15 @@
     [self writeiTunEXTCMetadataWithFileHandle:fileHandle
                                   metadataKey:MP42MetadataKeyUnofficialAbridged
                                     iTunesKey:"ABRIDGED"];
+    [self writeiTunEXTCMetadataWithFileHandle:fileHandle
+                                  metadataKey:MP42MetadataKeyIMDB
+                                    iTunesKey:"IMDB"];
+    [self writeiTunEXTCMetadataWithFileHandle:fileHandle
+                                  metadataKey:MP42MetadataKeyTMDB
+                                    iTunesKey:"TMDB"];
+    [self writeiTunEXTCMetadataWithFileHandle:fileHandle
+                                  metadataKey:MP42MetadataKeyTVDB
+                                    iTunesKey:"TVDB"];
 }
 
 #pragma mark - NSSecureCoding

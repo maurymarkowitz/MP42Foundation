@@ -212,6 +212,10 @@ NSString *const MP42MetadataKeyAccountCountry = @"iTunes Country";
 NSString *const MP42MetadataKeyPurchasedDate = @"Purchase Date";
 NSString *const MP42MetadataKeyOnlineExtras = @"Online Extras";
 
+NSString *const MP42MetadataKeyIMDB = @"IMDB";
+NSString *const MP42MetadataKeyTMDB = @"TMDB";
+NSString *const MP42MetadataKeyTVDB = @"TVDB";
+
 NSString *const MP42MetadataKeySortName = @"Sort Name";
 NSString *const MP42MetadataKeySortArtist = @"Sort Artist";
 NSString *const MP42MetadataKeySortAlbumArtist = @"Sort Album Artist";

@@ -108,6 +108,11 @@ extern NSString *const MP42MetadataKeyAccountCountry;           // Int
 extern NSString *const MP42MetadataKeyPurchasedDate;            // Date
 extern NSString *const MP42MetadataKeyOnlineExtras;             // String
 
+// external catalog identifiers stored as iTunes freeform metadata.
+extern NSString *const MP42MetadataKeyIMDB;                       // String
+extern NSString *const MP42MetadataKeyTMDB;                       // String
+extern NSString *const MP42MetadataKeyTVDB;                       // String
+
 // Sort Metadata keys
 extern NSString *const MP42MetadataKeySortName;                 // String
 extern NSString *const MP42MetadataKeySortArtist;               // String
