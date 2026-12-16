@@ -1140,9 +1140,14 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     for (MP42Track *track in tracksToUpdate) {
         if (track.isEdited) {
             if (![track writeToFile:self.fileHandle error:outError]) {
+                if (outError && !*outError) {
+                    *outError = MP42Error(@"The file could not be saved.", @"A track's properties could not be written.", 101);
+                }
                 if (outError && *outError) {
                     [_logger writeErrorToLog:*outError];
                 }
+                [self stopWriting];
+                return NO;
             }
         }
     }
