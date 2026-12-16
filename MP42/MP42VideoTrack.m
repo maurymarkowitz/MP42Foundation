@@ -337,7 +337,7 @@ static uint32_t convertToFixedPoint(CGFloat value) {
             }
 
             if (self.updatedProperty[@"coll"] || self.muxed == NO) {
-                if (self.coll.MaxCLL > 0 && self.coll.MaxFALL > 0) {
+                if (self.coll.MaxCLL > 0 || self.coll.MaxFALL > 0) {
                     MP4SetContentLightMetadata(fileHandle, self.trackId, _coll.MaxCLL, _coll.MaxFALL);
                 }
                 else {

@@ -104,6 +104,7 @@
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
+    [super encodeWithCoder:coder];
     [coder encodeInt32:_bitRate forKey:@"bitRate"];
     [coder encodeInt32:_mixDown forKey:@"mixDownType"];
     [coder encodeFloat:_drc forKey:@"drc"];
@@ -160,6 +161,7 @@
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
+    [super encodeWithCoder:coder];
     [coder encodeInteger:_frameRate forKey:@"frameRate"];
 }
 

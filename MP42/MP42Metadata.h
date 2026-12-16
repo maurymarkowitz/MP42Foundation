@@ -11,6 +11,27 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/** One immutable data element of an iTunes freeform atom. Bytes are never coerced. */
+@interface MP42FreeformValue : NSObject <NSSecureCoding, NSCopying>
+@property (nonatomic, readonly, copy) NSData *data;
+@property (nonatomic, readonly) uint32_t typeCode;
+@property (nonatomic, readonly) uint8_t typeSetIdentifier;
+@property (nonatomic, readonly) uint32_t locale;
+- (instancetype)initWithData:(NSData *)data typeCode:(uint32_t)typeCode typeSetIdentifier:(uint8_t)typeSetIdentifier locale:(uint32_t)locale;
+- (instancetype)initWithString:(NSString *)string;
+@property (nonatomic, readonly, nullable) NSString *stringValue;
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
+/** One atom occurrence; repeated keys and multiple ordered data elements are supported. */
+@interface MP42FreeformItem : NSObject <NSSecureCoding, NSCopying>
+@property (nonatomic, readonly, copy, nullable) NSString *namespaceName;
+@property (nonatomic, readonly, copy, nullable) NSString *name;
+@property (nonatomic, readonly, copy) NSArray<MP42FreeformValue *> *values;
+- (instancetype)initWithNamespace:(nullable NSString *)namespaceName name:(nullable NSString *)name values:(NSArray<MP42FreeformValue *> *)values;
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 @interface MP42Metadata : NSObject <NSSecureCoding, NSCopying>
 
 /**
@@ -39,6 +60,21 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)removeMetadataItems:(NSArray<MP42MetadataItem *> *)items;
 
 @property (nonatomic, readonly) NSArray<MP42MetadataItem *> *items;
+
+/** Ordered unrecognized file-level ---- atoms. Known iTunes fields retain their existing API.
+ Setting this snapshot supports undo; removed keys are tracked across copies and archives.
+ This is not QuickTime udta, mdta, or track-scoped metadata.
+ */
+@property (nonatomic, copy) NSArray<MP42FreeformItem *> *freeformItems;
+- (NSArray<MP42FreeformItem *> *)freeformItemsForNamespace:(NSString *)namespaceName name:(NSString *)name;
+/** Removes custom freeforms and preserved unknown movie-credit members. */
+- (void)removeAllFreeformMetadata;
+/** Explicitly removes both original-source/format fields, including undecodable records. */
+- (void)removeAllQuickTimeSourceMetadata;
+/** Replaces all occurrences of this key; an empty values array removes the key. */
++ (BOOL)canStoreFreeformNamespace:(NSString *)namespaceName name:(NSString *)name NS_SWIFT_NAME(canStoreFreeform(namespace:name:));
+- (void)setFreeformValues:(NSArray<MP42FreeformValue *> *)values forNamespace:(NSString *)namespaceName name:(NSString *)name;
+
 
 /*!
 	@abstract			Filters an array of MP42MetadataItems according to identifier.

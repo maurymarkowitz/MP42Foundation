@@ -13,11 +13,178 @@
 
 #import "NSString+MP42Additions.h"
 #import "MP42MetadataUtilities.h"
+#import "MP42Languages.h"
+
+// QuickTime international-text atoms are direct udta children, not iTunes ilst items.
+// Keep media bytes in place: a larger replacement moov is appended, never inserted.
+static uint32_t qtUInt32(const uint8_t *bytes) {
+    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) | ((uint32_t)bytes[2] << 8) | bytes[3];
+}
+static BOOL qtAtom(NSData *data, NSUInteger offset, NSUInteger *size, NSUInteger *header) {
+    if (offset > data.length || data.length - offset < 8) { return NO; }
+    const uint8_t *bytes = (const uint8_t *)data.bytes + offset;
+    uint64_t length = qtUInt32(bytes);
+    *header = 8;
+    if (length == 1) {
+        if (data.length - offset < 16) { return NO; }
+        length = ((uint64_t)qtUInt32(bytes + 8) << 32) | qtUInt32(bytes + 12);
+        *header = 16;
+    } else if (length == 0) { length = data.length - offset; }
+    if (length < *header || length > data.length - offset) { return NO; }
+    *size = (NSUInteger)length;
+    return YES;
+}
+static BOOL qtType(NSData *data, NSUInteger offset, const char *type) {
+    return memcmp((const uint8_t *)data.bytes + offset + 4, type, 4) == 0;
+}
+static NSData *qtBox(const char *type, NSData *payload) {
+    if (payload.length > UINT32_MAX - 8) { return nil; }
+    uint32_t size = CFSwapInt32HostToBig((uint32_t)payload.length + 8);
+    NSMutableData *box = [NSMutableData dataWithBytes:&size length:4];
+    [box appendBytes:type length:4];
+    [box appendData:payload];
+    return box;
+}
+static NSData *qtReadMoov(NSFileHandle *handle, uint64_t *position) {
+    uint64_t end = [handle seekToEndOfFile];
+    for (uint64_t offset = 0; offset <= end && end - offset >= 8;) {
+        [handle seekToFileOffset:offset];
+        NSData *header = [handle readDataOfLength:16];
+        if (header.length < 8) { return nil; }
+        const uint8_t *bytes = header.bytes;
+        uint64_t size = qtUInt32(bytes);
+        NSUInteger headerSize = 8;
+        if (size == 1) {
+            if (header.length < 16) { return nil; }
+            size = ((uint64_t)qtUInt32(bytes + 8) << 32) | qtUInt32(bytes + 12);
+            headerSize = 16;
+        } else if (size == 0) { size = end - offset; }
+        if (size < headerSize || size > end - offset) { return nil; }
+        if (qtType(header, 0, "moov")) {
+            // Bound memory use independently of media-file size.
+            if (size > 64 * 1024 * 1024) { return nil; }
+            [handle seekToFileOffset:offset];
+            NSData *moov = [handle readDataOfLength:(NSUInteger)size];
+            if (moov.length != size) { return nil; }
+            *position = offset;
+            return moov;
+        }
+        offset += size;
+    }
+    return nil;
+}
+static NSString *qtText(NSData *payload, NSString **tag, NSRange *recordRange) {
+    const uint8_t *bytes = payload.bytes;
+    for (NSUInteger offset = 0; payload.length - offset >= 4;) {
+        NSUInteger length = ((NSUInteger)bytes[offset] << 8) | bytes[offset + 1];
+        uint16_t language = ((uint16_t)bytes[offset + 2] << 8) | bytes[offset + 3];
+        if (length < 4 || length > payload.length - offset) { return nil; }
+        NSData *text = [payload subdataWithRange:NSMakeRange(offset + 4, length - 4)];
+        NSString *value = nil;
+        if (language >= 0x400 && language != 0x7FFF) {
+            const uint8_t *characters = text.bytes;
+            NSStringEncoding encoding = text.length >= 2 && characters[0] == 0xFE && characters[1] == 0xFF ? NSUTF16StringEncoding : NSUTF8StringEncoding;
+            value = [[NSString alloc] initWithData:text encoding:encoding];
+            char code[4] = { ((language >> 10) & 31) + 0x60, ((language >> 5) & 31) + 0x60, (language & 31) + 0x60, 0 };
+            if (tag) { *tag = [MP42Languages.defaultManager extendedTagForISO_639_2:@(code)]; }
+        } else {
+            if (tag) { *tag = [MP42Languages.defaultManager extendedTagForQTCode:[NSString stringWithFormat:@"%u", language]]; }
+            // Roman text can be decoded safely here; preserve other legacy scripts raw.
+            if (language == 0 || language == 0x7FFF) { value = [[NSString alloc] initWithData:text encoding:NSMacOSRomanStringEncoding]; }
+        }
+        if (value) {
+            if (recordRange) { *recordRange = NSMakeRange(offset, length); }
+            return value;
+        }
+        offset += length;
+    }
+    return nil;
+}
+static NSData *qtTextPayload(MP42MetadataItem *item) {
+    NSData *text = [item.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    if (!text || text.length > UINT16_MAX - 4) { return nil; }
+    NSString *code = [MP42Languages.defaultManager ISO_639_2CodeForExtendedTag:item.extendedLanguageTag ?: @"und"];
+    if (code.length != 3) { code = @"und"; }
+    uint16_t language = 0;
+    for (NSUInteger index = 0; index < 3; index++) {
+        unichar character = [code characterAtIndex:index];
+        if (character < 'a' || character > 'z') { return nil; }
+        language = (language << 5) | (character - 0x60);
+    }
+    uint16_t header[2] = { CFSwapInt16HostToBig((uint16_t)text.length + 4), CFSwapInt16HostToBig(language) };
+    NSMutableData *payload = [NSMutableData dataWithBytes:header length:4];
+    [payload appendData:text];
+    return payload;
+}
+
+@implementation MP42FreeformValue
++ (BOOL)supportsSecureCoding { return YES; }
+- (instancetype)initWithData:(NSData *)data typeCode:(uint32_t)typeCode typeSetIdentifier:(uint8_t)typeSetIdentifier locale:(uint32_t)locale {
+    if ((self = [super init])) {
+        _data = [data copy]; _typeCode = typeCode; _typeSetIdentifier = typeSetIdentifier; _locale = locale;
+    }
+    return self;
+}
+- (instancetype)initWithString:(NSString *)string {
+    return [self initWithData:[string dataUsingEncoding:NSUTF8StringEncoding] typeCode:MP4_ITMF_BT_UTF8 typeSetIdentifier:0 locale:0];
+}
+- (NSString *)stringValue {
+    return self.typeCode == MP4_ITMF_BT_UTF8 ? [[NSString alloc] initWithData:self.data encoding:NSUTF8StringEncoding] : nil;
+}
+- (id)copyWithZone:(NSZone *)zone { return self; }
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:_data forKey:@"data"];
+    [coder encodeInt64:_typeCode forKey:@"type"];
+    [coder encodeInt64:_typeSetIdentifier forKey:@"typeSet"];
+    [coder encodeInt64:_locale forKey:@"locale"];
+}
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    NSData *data = [coder decodeObjectOfClass:NSData.class forKey:@"data"];
+    if (!data) { return nil; }
+    return [self initWithData:data typeCode:(uint32_t)[coder decodeInt64ForKey:@"type"] typeSetIdentifier:(uint8_t)[coder decodeInt64ForKey:@"typeSet"] locale:(uint32_t)[coder decodeInt64ForKey:@"locale"]];
+}
+@end
+
+@implementation MP42FreeformItem
++ (BOOL)supportsSecureCoding { return YES; }
+- (instancetype)initWithNamespace:(NSString *)namespaceName name:(NSString *)name values:(NSArray<MP42FreeformValue *> *)values {
+    if ((self = [super init])) {
+        _namespaceName = [namespaceName copy]; _name = [name copy]; _values = [values copy];
+    }
+    return self;
+}
+- (id)copyWithZone:(NSZone *)zone { return self; }
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:_namespaceName forKey:@"namespaceName"];
+    [coder encodeObject:_name forKey:@"name"];
+    [coder encodeObject:_values forKey:@"values"];
+}
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    NSString *namespaceName = [coder decodeObjectOfClass:NSString.class forKey:@"namespaceName"];
+    NSString *name = [coder decodeObjectOfClass:NSString.class forKey:@"name"];
+    NSArray *values = [coder decodeObjectOfClasses:[NSSet setWithObjects:NSArray.class, MP42FreeformValue.class, nil] forKey:@"values"];
+    if (!values) { return nil; }
+    return [self initWithNamespace:namespaceName name:name values:values];
+}
+@end
+
+// Structured keys avoid collisions between names containing punctuation.
+static NSArray *freeformKey(MP42FreeformItem *item) {
+    return @[item.namespaceName ?: NSNull.null, item.name ?: NSNull.null];
+}
+static BOOL isManagedITunesKey(NSString *namespaceName, NSString *name) {
+    return [namespaceName isEqualToString:@"com.apple.iTunes"] &&
+        [@[@"iTunEXTC", @"iTunMOVI", @"SUBTITLE", @"LANGUAGE", @"ASIN", @"ABRIDGED", @"IMDB", @"TMDB", @"TVDB"] containsObject:name ?: @""];
+}
 
 @interface MP42Metadata ()
 
 @property (nonatomic, readonly MP42_DIRECT) NSMutableArray<MP42MetadataItem *> *itemsArray;
 @property (nonatomic, readonly MP42_DIRECT) NSMutableDictionary<NSString *, MP42MetadataItem *> *itemsMap;
+
+@property (nonatomic, strong) NSMutableSet<NSArray *> *freeformKeys;
+@property (nonatomic, copy) NSDictionary *movieInfo;
+@property (nonatomic, copy) NSDictionary<NSString *, NSArray<NSData *> *> *qtSourceAtoms;
 
 @property (nonatomic, readwrite, getter=isArtworkEdited) BOOL artworkEdited;
 @property (nonatomic, readwrite, getter=isEdited) BOOL edited;
@@ -35,6 +202,8 @@
         _itemsMap = [[NSMutableDictionary alloc] init];
         _edited = NO;
         _artworkEdited = NO;
+        _freeformItems = @[];
+        _freeformKeys = [NSMutableSet set];
 	}
 
     return self;
@@ -45,6 +214,8 @@
     self = [self init];
     if (self) {
         [self readMetaDataFromFileHandle:fileHandle];
+        const char *filename = MP4GetFilename(fileHandle);
+        if (filename) { [self readQuickTimeUserDataFromURL:[NSURL fileURLWithPath:@(filename)]]; }
 	}
 
     return self;
@@ -83,6 +254,381 @@
     _artworkEdited = artworkEdited;
 }
 
+#pragma mark - Official QuickTime source and format metadata
+
+- (void)readQuickTimeUserDataFromURL:(NSURL *)url {
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:url error:NULL];
+    if (!handle) { return; }
+    @try {
+        uint64_t position = 0;
+        NSData *moov = qtReadMoov(handle, &position);
+        NSUInteger moovSize, moovHeader;
+        if (!moov || !qtAtom(moov, 0, &moovSize, &moovHeader)) { return; }
+        NSMutableDictionary *snapshots = [NSMutableDictionary dictionary];
+        // Preserve complete file-level meta boxes: keys/indexes, typed values,
+        // localization and unknown ilst children remain reconstructable together.
+        BOOL hasMetadataSnapshot = [self freeformItemsForNamespace:@"com.moover" name:@"QT_MOOV_META"].count ||
+            [self freeformItemsForNamespace:@"com.moover" name:@"QT_UDTA_META"].count ||
+            [self freeformItemsForNamespace:@"com.moover" name:@"QT_UDTA_ITEMS"].count;
+        NSMutableArray<MP42FreeformValue *> *moovMetadata = [NSMutableArray array];
+        NSMutableArray<MP42FreeformValue *> *udtaMetadata = [NSMutableArray array];
+        NSMutableArray<MP42FreeformValue *> *udtaItems = [NSMutableArray array];
+        NSDictionary *keys = @{@"src": MP42MetadataKeyOriginalSource, @"fmt": MP42MetadataKeyOriginalFormat};
+        for (NSUInteger offset = moovHeader; offset < moov.length;) {
+            NSUInteger size, header;
+            if (!qtAtom(moov, offset, &size, &header)) { return; }
+            if (!hasMetadataSnapshot && qtType(moov, offset, "meta")) {
+                NSData *atom = [moov subdataWithRange:NSMakeRange(offset, size)];
+                [moovMetadata addObject:[[MP42FreeformValue alloc] initWithData:atom typeCode:0 typeSetIdentifier:0 locale:0]];
+            }
+            if (qtType(moov, offset, "udta")) {
+                NSData *udta = [moov subdataWithRange:NSMakeRange(offset + header, size - header)];
+                for (NSUInteger child = 0; child < udta.length;) {
+                    NSUInteger childSize, childHeader;
+                    if (!qtAtom(udta, child, &childSize, &childHeader)) { return; }
+                    if (!hasMetadataSnapshot && qtType(udta, child, "meta")) {
+                        NSData *atom = [udta subdataWithRange:NSMakeRange(child, childSize)];
+                        [udtaMetadata addObject:[[MP42FreeformValue alloc] initWithData:atom typeCode:0 typeSetIdentifier:0 locale:0]];
+                    }
+                    if (!hasMetadataSnapshot && !qtType(udta, child, "meta")) {
+                        NSData *atom = [udta subdataWithRange:NSMakeRange(child, childSize)];
+                        [udtaItems addObject:[[MP42FreeformValue alloc] initWithData:atom typeCode:0 typeSetIdentifier:0 locale:0]];
+                    }
+                    const uint8_t *type = (const uint8_t *)udta.bytes + child + 4;
+                    NSString *code = type[0] == 0xA9 ? [[NSString alloc] initWithBytes:type + 1 length:3 encoding:NSASCIIStringEncoding] : nil;
+                    // AVFoundation does not expose every legacy international-text
+                    // record. Decode these two meanings without relabeling dates.
+                    if ([code isEqualToString:@"aut"] || [code isEqualToString:@"day"]) {
+                        NSData *payload = [udta subdataWithRange:NSMakeRange(child + childHeader, childSize - childHeader)];
+                        NSString *language = nil;
+                        NSString *text = qtText(payload, &language, NULL);
+                        if (text && [code isEqualToString:@"aut"] && ![self metadataItemsFilteredByIdentifier:MP42MetadataKeyAuthor].count) {
+                            [self addMetadataItem:[MP42MetadataItem metadataItemWithIdentifier:MP42MetadataKeyAuthor value:text dataType:MP42MetadataItemDataTypeString extendedLanguageTag:language]];
+                        } else if (text && [code isEqualToString:@"day"] && ![self freeformItemsForNamespace:@"com.moover" name:@"CREATION_DATE"].count) {
+                            [self setFreeformValues:@[[[MP42FreeformValue alloc] initWithString:text]] forNamespace:@"com.moover" name:@"CREATION_DATE"];
+                        }
+                    }
+                    if (keys[code ?: @""]) {
+                        NSData *payload = [udta subdataWithRange:NSMakeRange(child + childHeader, childSize - childHeader)];
+                        NSMutableArray *records = snapshots[code];
+                        if (!records) { records = [NSMutableArray array]; snapshots[code] = records; }
+                        [records addObject:payload];
+                        NSString *tag = nil;
+                        NSString *text = qtText(payload, &tag, NULL);
+                        if (text && ![self metadataItemsFilteredByIdentifier:keys[code]].count) {
+                            [self addMetadataItem:[MP42MetadataItem metadataItemWithIdentifier:keys[code] value:text dataType:MP42MetadataItemDataTypeString extendedLanguageTag:tag]];
+                        }
+                    }
+                    child += childSize;
+                }
+            }
+            offset += size;
+        }
+        // Reading source snapshots must not register undo or mark a file edited.
+        NSMutableArray *preserved = [_freeformItems mutableCopy];
+        for (NSArray *entry in @[@[@"QT_MOOV_META", moovMetadata], @[@"QT_UDTA_META", udtaMetadata], @[@"QT_UDTA_ITEMS", udtaItems]]) {
+            NSString *name = entry[0];
+            NSArray *values = entry[1];
+            if (values.count) {
+                [preserved addObject:[[MP42FreeformItem alloc] initWithNamespace:@"com.moover" name:name values:values]];
+                [_freeformKeys addObject:@[@"com.moover", name]];
+            }
+        }
+        _freeformItems = [preserved copy];
+        _qtSourceAtoms = [snapshots copy];
+    } @catch (NSException *exception) {
+        // Leave unsupported/malformed structures untouched rather than guessing.
+    } @finally { [handle closeFile]; }
+}
+
+- (BOOL)writeQuickTimeUserDataToURL:(NSURL *)url error:(NSError * _Nullable __autoreleasing * _Nullable)error {
+    NSArray *identifiers = @[MP42MetadataKeyOriginalSource, MP42MetadataKeyOriginalFormat];
+    if (!_qtSourceAtoms && ![self metadataItemsFilteredByIdentifiers:identifiers].count) { return YES; }
+    NSFileHandle *handle = [NSFileHandle fileHandleForUpdatingURL:url error:error];
+    if (!handle) { return NO; }
+    BOOL success = NO;
+    @try {
+        uint64_t position = 0;
+        NSData *moov = qtReadMoov(handle, &position);
+        NSUInteger moovSize, moovHeader;
+        if (!moov || !qtAtom(moov, 0, &moovSize, &moovHeader)) { return NO; }
+        NSMutableData *replacement = [NSMutableData data];
+        NSArray *codes = @[@"src", @"fmt"];
+        for (NSUInteger index = 0; index < codes.count; index++) {
+            NSString *code = codes[index];
+            MP42MetadataItem *item = [self metadataItemsFilteredByIdentifier:identifiers[index]].firstObject;
+            NSArray<NSData *> *originals = _qtSourceAtoms[code] ?: @[];
+            NSMutableArray<NSData *> *payloads = [originals mutableCopy];
+            if (item) {
+                BOOL unchanged = NO;
+                NSUInteger selectedIndex = NSNotFound;
+                NSRange selectedRange = NSMakeRange(0, 0);
+                for (NSUInteger recordIndex = 0; recordIndex < originals.count; recordIndex++) {
+                    NSData *payload = originals[recordIndex];
+                    NSString *tag = nil;
+                    NSString *text = qtText(payload, &tag, &selectedRange);
+                    if (text) {
+                        selectedIndex = recordIndex;
+                        unchanged = [text isEqualToString:item.stringValue] && [(tag ?: @"und") isEqualToString:(item.extendedLanguageTag ?: @"und")];
+                        break;
+                    }
+                }
+                if (!unchanged) {
+                    NSData *payload = qtTextPayload(item);
+                    if (!payload) { return NO; }
+                    if (selectedIndex != NSNotFound) {
+                        NSMutableData *updatedRecord = [originals[selectedIndex] mutableCopy];
+                        [updatedRecord replaceBytesInRange:selectedRange withBytes:payload.bytes length:payload.length];
+                        payloads[selectedIndex] = updatedRecord;
+                    } else { [payloads insertObject:payload atIndex:0]; }
+                }
+            } else if (originals.count) {
+                // A record that cannot be decoded remains raw unless explicitly cleared.
+                BOOL readable = NO;
+                for (NSData *payload in originals) { if (qtText(payload, NULL, NULL)) { readable = YES; break; } }
+                if (readable) { [payloads removeAllObjects]; }
+            }
+            char type[4] = { (char)0xA9, 0, 0, 0 };
+            memcpy(type + 1, code.UTF8String, 3);
+            for (NSData *payload in payloads) {
+                NSData *atom = qtBox(type, payload);
+                if (!atom) { return NO; }
+                [replacement appendData:atom];
+            }
+        }
+        NSMutableData *children = [NSMutableData data];
+        BOOL inserted = NO;
+        for (NSUInteger offset = moovHeader; offset < moov.length;) {
+            NSUInteger size, header;
+            if (!qtAtom(moov, offset, &size, &header)) { return NO; }
+            if (qtType(moov, offset, "udta")) {
+                NSData *udta = [moov subdataWithRange:NSMakeRange(offset + header, size - header)];
+                NSMutableData *kept = [NSMutableData data];
+                for (NSUInteger child = 0; child < udta.length;) {
+                    NSUInteger childSize, childHeader;
+                    if (!qtAtom(udta, child, &childSize, &childHeader)) { return NO; }
+                    if (!qtType(udta, child, "\251src") && !qtType(udta, child, "\251fmt")) {
+                        [kept appendData:[udta subdataWithRange:NSMakeRange(child, childSize)]];
+                    }
+                    child += childSize;
+                }
+                if (!inserted) { [kept appendData:replacement]; inserted = YES; }
+                NSData *atom = qtBox("udta", kept);
+                if (!atom) { return NO; }
+                [children appendData:atom];
+            } else { [children appendData:[moov subdataWithRange:NSMakeRange(offset, size)]]; }
+            offset += size;
+        }
+        if (!inserted && replacement.length) { [children appendData:qtBox("udta", replacement)]; }
+        NSData *updated = qtBox("moov", children);
+        if (!updated || updated.length > 64 * 1024 * 1024) { return NO; }
+        if ([updated isEqualToData:moov]) { success = YES; return YES; }
+        // Refuse open-ended atoms: appending a moov would otherwise extend their payload.
+        uint64_t end = [handle seekToEndOfFile];
+        for (uint64_t offset = 0; offset < end;) {
+            if (end - offset < 8) { return NO; }
+            [handle seekToFileOffset:offset];
+            NSData *header = [handle readDataOfLength:16];
+            if (header.length < 8) { return NO; }
+            const uint8_t *bytes = header.bytes;
+            uint64_t size = qtUInt32(bytes);
+            if (!size) { return NO; }
+            if (size == 1) {
+                if (header.length < 16) { return NO; }
+                size = ((uint64_t)qtUInt32(bytes + 8) << 32) | qtUInt32(bytes + 12);
+                if (size < 16) { return NO; }
+            } else if (size < 8) { return NO; }
+            if (size > end - offset) { return NO; }
+            offset += size;
+        }
+        [handle seekToEndOfFile];
+        [handle writeData:updated];
+        [handle synchronizeFile];
+        [handle seekToFileOffset:position + 4];
+        [handle writeData:[NSData dataWithBytes:"free" length:4]];
+        [handle synchronizeFile];
+        success = YES;
+    } @catch (NSException *exception) {
+        success = NO;
+    } @finally {
+        [handle closeFile];
+        if (!success && error && !*error) {
+            *error = [NSError errorWithDomain:@"MP42Error" code:101 userInfo:@{NSLocalizedDescriptionKey: @"QuickTime source/format metadata could not be written."}];
+        }
+    }
+    return success;
+}
+
+#pragma mark - Generic freeform metadata
+
++ (BOOL)canStoreFreeformNamespace:(NSString *)namespaceName name:(NSString *)name {
+    NSString *nul = [NSString stringWithFormat:@"%C", (unichar)0];
+    return namespaceName.length && name.length && !isManagedITunesKey(namespaceName, name) &&
+        [namespaceName rangeOfString:nul].location == NSNotFound && [name rangeOfString:nul].location == NSNotFound;
+}
+
+- (void)setFreeformItems:(NSArray<MP42FreeformItem *> *)items {
+    for (MP42FreeformItem *item in items) {
+        if (isManagedITunesKey(item.namespaceName, item.name)) {
+            [NSException raise:NSInvalidArgumentException format:@"Use the existing metadata API for the managed iTunes key %@", item.name];
+        }
+        for (NSString *component in @[item.namespaceName ?: @"", item.name ?: @""]) {
+            if ([component rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location != NSNotFound) {
+                [NSException raise:NSInvalidArgumentException format:@"Freeform namespace and name cannot contain NUL"];
+            }
+        }
+    }
+    [[self.undo prepareWithInvocationTarget:self] setFreeformItems:_freeformItems];
+    for (MP42FreeformItem *item in _freeformItems) { [_freeformKeys addObject:freeformKey(item)]; }
+    for (MP42FreeformItem *item in items) { [_freeformKeys addObject:freeformKey(item)]; }
+    _freeformItems = [items copy];
+    self.edited = YES;
+}
+
+- (NSArray<MP42FreeformItem *> *)freeformItemsForNamespace:(NSString *)namespaceName name:(NSString *)name {
+    NSPredicate *predicate = [NSPredicate predicateWithBlock:^BOOL(MP42FreeformItem *item, NSDictionary *bindings) {
+        return [item.namespaceName isEqualToString:namespaceName] && [item.name isEqualToString:name];
+    }];
+    return [self.freeformItems filteredArrayUsingPredicate:predicate];
+}
+
+- (void)setFreeformValues:(NSArray<MP42FreeformValue *> *)values forNamespace:(NSString *)namespaceName name:(NSString *)name {
+    if (isManagedITunesKey(namespaceName, name)) {
+        [NSException raise:NSInvalidArgumentException format:@"Use the existing metadata API for %@", name];
+    }
+    NSMutableArray *items = [self.freeformItems mutableCopy];
+    [items removeObjectsInArray:[self freeformItemsForNamespace:namespaceName name:name]];
+    if (values.count) {
+        [items addObject:[[MP42FreeformItem alloc] initWithNamespace:namespaceName name:name values:values]];
+    }
+    // Record explicit removal even if this key was not present in the source model.
+    [_freeformKeys addObject:@[namespaceName, name]];
+    self.freeformItems = items;
+}
+
+- (void)setMovieInfo:(NSDictionary *)movieInfo {
+    [[self.undo prepareWithInvocationTarget:self] setMovieInfo:_movieInfo];
+    _movieInfo = [movieInfo copy];
+    self.edited = YES;
+}
+
+- (void)removeAllFreeformMetadata {
+    self.freeformItems = @[];
+    self.movieInfo = @{};
+}
+
+- (void)setQtSourceAtoms:(NSDictionary<NSString *, NSArray<NSData *> *> *)atoms {
+    [[self.undo prepareWithInvocationTarget:self] setQtSourceAtoms:_qtSourceAtoms];
+    _qtSourceAtoms = [atoms copy];
+    self.edited = YES;
+}
+
+- (void)removeAllQuickTimeSourceMetadata {
+    [self removeMetadataItems:[self metadataItemsFilteredByIdentifiers:@[MP42MetadataKeyOriginalSource, MP42MetadataKeyOriginalFormat]]];
+    self.qtSourceAtoms = @{};
+}
+
+- (void)mergeFreeformMetadata:(MP42Metadata *)metadata overwrite:(BOOL)overwrite {
+    NSMutableArray *items = [self.freeformItems mutableCopy];
+    NSMutableSet *existingKeys = [NSMutableSet set];
+    for (MP42FreeformItem *item in items) { [existingKeys addObject:freeformKey(item)]; }
+    if (overwrite) {
+        NSIndexSet *removed = [items indexesOfObjectsPassingTest:^BOOL(MP42FreeformItem *item, NSUInteger index, BOOL *stop) {
+            return [metadata->_freeformKeys containsObject:freeformKey(item)];
+        }];
+        [items removeObjectsAtIndexes:removed];
+    }
+    for (MP42FreeformItem *item in metadata.freeformItems) {
+        if (overwrite || ![existingKeys containsObject:freeformKey(item)]) { [items addObject:item]; }
+    }
+    self.freeformItems = items;
+    if (overwrite) { [_freeformKeys unionSet:metadata->_freeformKeys]; }
+    if (metadata->_qtSourceAtoms) {
+        NSMutableDictionary *snapshots = [_qtSourceAtoms mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSDictionary *identifiers = @{@"src": MP42MetadataKeyOriginalSource, @"fmt": MP42MetadataKeyOriginalFormat};
+        for (NSString *code in metadata->_qtSourceAtoms) {
+            if (overwrite || (!snapshots[code] && !self.itemsMap[identifiers[code]])) {
+                snapshots[code] = metadata->_qtSourceAtoms[code];
+            }
+        }
+        _qtSourceAtoms = [snapshots copy];
+    }
+    if (metadata->_movieInfo && (overwrite || !_movieInfo)) { _movieInfo = [metadata->_movieInfo copy]; }
+}
+
+- (void)readFreeformMetadata:(MP4FileHandle)handle {
+    MP4ItmfItemList *list = MP4ItmfGetItemsByCode(handle, "----");
+    if (!list) { return; }
+    NSMutableArray *items = [NSMutableArray array];
+    for (uint32_t i = 0; i < list->size; i++) {
+        MP4ItmfItem *raw = &list->elements[i];
+        NSString *namespaceName = raw->mean ? @(raw->mean) : nil;
+        NSString *name = raw->name ? @(raw->name) : nil;
+        NSMutableArray *values = [NSMutableArray array];
+        for (uint32_t j = 0; j < raw->dataList.size; j++) {
+            MP4ItmfData *data = &raw->dataList.elements[j];
+            NSData *bytes = [NSData dataWithBytes:data->value length:data->valueSize];
+            [values addObject:[[MP42FreeformValue alloc] initWithData:bytes typeCode:data->typeCode typeSetIdentifier:data->typeSetIdentifier locale:data->locale]];
+            if ([namespaceName isEqualToString:@"com.apple.iTunes"] && [name isEqualToString:@"iTunMOVI"]) {
+                id plist = [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:NULL];
+                if ([plist isKindOfClass:NSDictionary.class]) { _movieInfo = [plist copy]; }
+            }
+        }
+        if (!isManagedITunesKey(namespaceName, name)) {
+            MP42FreeformItem *item = [[MP42FreeformItem alloc] initWithNamespace:namespaceName name:name values:values];
+            [items addObject:item];
+            [_freeformKeys addObject:freeformKey(item)];
+        }
+    }
+    _freeformItems = [items copy];
+    MP4ItmfItemListFree(list);
+}
+
+- (BOOL)writeFreeformMetadata:(MP4FileHandle)handle {
+    // Validate before removing any destination entries. Never truncate payload lengths.
+    for (MP42FreeformItem *item in self.freeformItems) {
+        if (item.values.count > UINT32_MAX) { return NO; }
+        for (MP42FreeformValue *value in item.values) {
+            if (value.data.length > UINT32_MAX || value.typeCode > 0xFFFFFF) { return NO; }
+        }
+    }
+    MP4ItmfItemList *list = MP4ItmfGetItemsByCode(handle, "----");
+    if (list) {
+        for (uint32_t i = 0; i < list->size; i++) {
+            MP4ItmfItem *raw = &list->elements[i];
+            NSArray *key = @[raw->mean ? @(raw->mean) : NSNull.null, raw->name ? @(raw->name) : NSNull.null];
+            if ([_freeformKeys containsObject:key] && !MP4ItmfRemoveItem(handle, raw)) {
+                MP4ItmfItemListFree(list); return NO;
+            }
+        }
+        MP4ItmfItemListFree(list);
+    }
+    for (MP42FreeformItem *item in self.freeformItems) {
+        MP4ItmfItem *raw = MP4ItmfItemAlloc("----", (uint32_t)item.values.count);
+        if (!raw) { return NO; }
+        raw->mean = item.namespaceName ? strdup(item.namespaceName.UTF8String) : NULL;
+        raw->name = item.name ? strdup(item.name.UTF8String) : NULL;
+        BOOL valid = (!item.namespaceName || raw->mean) && (!item.name || raw->name);
+        for (uint32_t j = 0; j < item.values.count && valid; j++) {
+            MP42FreeformValue *value = item.values[j];
+            MP4ItmfData *data = &raw->dataList.elements[j];
+            data->typeCode = (MP4ItmfBasicType)value.typeCode;
+            data->typeSetIdentifier = value.typeSetIdentifier;
+            data->locale = value.locale;
+            data->valueSize = (uint32_t)value.data.length;
+            if (data->valueSize) {
+                data->value = malloc(data->valueSize);
+                if (!data->value) { valid = NO; break; }
+                memcpy(data->value, value.data.bytes, data->valueSize);
+            }
+        }
+        BOOL success = valid && MP4ItmfAddItem(handle, raw);
+        MP4ItmfItemFree(raw);
+        if (!success) { return NO; }
+    }
+    return YES;
+}
+
 #pragma mark - Supported metadata
 
 + (NSArray<NSString *> *)availableMetadata
@@ -98,6 +644,7 @@
             MP42MetadataKeyHDVideo,
             MP42MetadataKeyGapless,
             MP42MetadataKeyPodcast,
+            MP42MetadataKeyiTunesU,
 			MP42MetadataKeyUserComment,
             MP42MetadataKeyUserGenre,
             MP42MetadataKeyReleaseDate,
@@ -123,6 +670,8 @@
             MP42MetadataKeyExecProducer,
             MP42MetadataKeyScreenwriters,
             MP42MetadataKeyCopyright,
+            MP42MetadataKeyOriginalSource,
+            MP42MetadataKeyOriginalFormat,
             MP42MetadataKeyEncodingTool,
             MP42MetadataKeyEncodedBy,
             MP42MetadataKeyKeywords,
@@ -188,6 +737,7 @@
             MP42MetadataKeyHDVideo,
             MP42MetadataKeyGapless,
             MP42MetadataKeyPodcast,
+            MP42MetadataKeyiTunesU,
             MP42MetadataKeyComposer,
 			MP42MetadataKeyUserComment,
             MP42MetadataKeyUserGenre,
@@ -216,6 +766,8 @@
             MP42MetadataKeyScreenwriters,
             MP42MetadataKeyLyrics,
             MP42MetadataKeyCopyright,
+            MP42MetadataKeyOriginalSource,
+            MP42MetadataKeyOriginalFormat,
             MP42MetadataKeyEncodingTool,
             MP42MetadataKeyEncodedBy,
             MP42MetadataKeyKeywords,
@@ -444,6 +996,7 @@
 #pragma mark - Mutators
 
 - (void)mergeMetadata:(MP42Metadata *)metadata overwrite:(BOOL)overwrite {
+    [self mergeFreeformMetadata:metadata overwrite:overwrite];
     NSArray<MP42MetadataItem *> *coverArts = [metadata metadataItemsFilteredByIdentifier:MP42MetadataKeyCoverArt];
 
     // Remove existings cover arts only if new one is available
@@ -778,6 +1331,9 @@
     if (tags->sortTVShow) {
         [self addMetadataItemWithUTF8String:tags->sortTVShow identifier:MP42MetadataKeySortTVShow];
     }
+    if (tags->itunesu) {
+        [self addMetadataItemWithBool:*tags->itunesu identifier:MP42MetadataKeyiTunesU];
+    }
     if (tags->podcast) {
         [self addMetadataItemWithBool:*tags->podcast identifier:MP42MetadataKeyPodcast];
     }
@@ -795,6 +1351,7 @@
     }
 
     MP4TagsFree(tags);
+    [self readFreeformMetadata:sourceHandle];
 
     for (NSString *metadataKey in @[MP42MetadataKeyIMDB, MP42MetadataKeyTMDB, MP42MetadataKeyTVDB]) {
         MP4ItmfItemList *freeformItems = MP4ItmfGetItemsByMeaning(sourceHandle, "com.apple.iTunes", metadataKey.UTF8String);
@@ -1009,12 +1566,13 @@
     }
 }
 
-- (void)writeMetadataWithFileHandle:(MP4FileHandle)fileHandle
+- (BOOL)writeMetadataWithFileHandle:(MP4FileHandle)fileHandle
 {
     NSParameterAssert(fileHandle);
 
-    if (self.isEdited == NO && self.isArtworkEdited == NO) {
-        return;
+    if (![self writeFreeformMetadata:fileHandle]) { return NO; }
+    if (self.isEdited == NO && self.isArtworkEdited == NO && _movieInfo == nil) {
+        return YES;
     }
 
     const MP4Tags *tags = MP4TagsAlloc();
@@ -1091,6 +1649,8 @@
     if (self.itemsMap[MP42MetadataKeyDiscCompilation]) {
         uint8_t value = self.itemsMap[MP42MetadataKeyDiscCompilation].numberValue.intValue;
         MP4TagsSetCompilation(tags, &value);
+    } else {
+        MP4TagsSetCompilation(tags, NULL);
     }
 
     MP4TagsSetCredits          (tags, self.itemsMap[MP42MetadataKeyCredits].stringValue.UTF8String);
@@ -1165,20 +1725,15 @@
         MP4TagsSetMediaType(tags, NULL);
     }
 
-    if (self.itemsMap[MP42MetadataKeyMediaKind].numberValue.intValue == 21) {
-        const uint8_t value = 1;
-        MP4TagsSetPodcast(tags, &value);
-    }
-    else {
-        MP4TagsSetPodcast(tags, NULL);
-    }
-
-    if (self.itemsMap[MP42MetadataKeyMediaKind].numberValue.intValue == 23) {
-        const uint8_t value = 1;
-        MP4TagsSetITunesU(tags, &value);
-    }
-    else {
-        MP4TagsSetITunesU(tags, NULL);
+    // An explicit flag (including false) wins. Infer only from an explicit media kind.
+    for (NSString *key in @[MP42MetadataKeyPodcast, MP42MetadataKeyiTunesU]) {
+        MP42MetadataItem *flag = self.itemsMap[key];
+        BOOL podcast = [key isEqualToString:MP42MetadataKeyPodcast];
+        BOOL inferred = self.itemsMap[MP42MetadataKeyMediaKind] &&
+            self.itemsMap[MP42MetadataKeyMediaKind].numberValue.intValue == (podcast ? 21 : 23);
+        const uint8_t value = flag ? flag.numberValue.boolValue : 1;
+        if (podcast) { MP4TagsSetPodcast(tags, flag || inferred ? &value : NULL); }
+        else { MP4TagsSetITunesU(tags, flag || inferred ? &value : NULL); }
     }
 
     if (self.itemsMap[MP42MetadataKeyHDVideo]) {
@@ -1197,14 +1752,6 @@
         MP4TagsSetGapless(tags, NULL);
     }
     
-    if (self.itemsMap[MP42MetadataKeyPodcast]) {
-        const uint8_t value = self.itemsMap[MP42MetadataKeyPodcast].numberValue.intValue;
-        MP4TagsSetPodcast(tags, &value);
-    }
-    else {
-        MP4TagsSetPodcast(tags, NULL);
-    }
-
     MP4TagsSetKeywords(tags, self.itemsMap[MP42MetadataKeyKeywords].stringValue.UTF8String);
     MP4TagsSetCategory(tags, self.itemsMap[MP42MetadataKeyCategory].stringValue.UTF8String);
 
@@ -1214,6 +1761,13 @@
     }
     else {
         MP4TagsSetContentRating(tags, NULL);
+    }
+
+    if (self.itemsMap[MP42MetadataKeyAccountKind]) {
+        const uint8_t value = self.itemsMap[MP42MetadataKeyAccountKind].numberValue.unsignedCharValue;
+        MP4TagsSetITunesAccountType(tags, &value);
+    } else {
+        MP4TagsSetITunesAccountType(tags, NULL);
     }
 
     if (self.itemsMap[MP42MetadataKeyAccountCountry]) {
@@ -1352,7 +1906,7 @@
     }
 
     MP4ItmfItemList *list = MP4ItmfGetItemsByMeaning(fileHandle, "com.apple.iTunes", "iTunMOVI");
-    NSMutableDictionary *iTunMovi = [[NSMutableDictionary alloc] init];;
+    NSMutableDictionary *iTunMovi = [_movieInfo mutableCopy] ?: [[NSMutableDictionary alloc] init];
     if (list) {
         uint32_t i;
         for (i = 0; i < list->size; i++) {
@@ -1364,7 +1918,9 @@
                 NSDictionary *dma = (NSDictionary *)[NSPropertyListSerialization propertyListWithData:xmlData
                                                                                               options:NSPropertyListMutableContainersAndLeaves
                                                                                                format:nil error:NULL];
-                iTunMovi = [dma mutableCopy];
+                if (!_movieInfo && [dma isKindOfClass:NSDictionary.class]) {
+                    iTunMovi = [dma mutableCopy];
+                }
             }
         }
         MP4ItmfItemListFree(list);
@@ -1476,6 +2032,7 @@
     [self writeiTunEXTCMetadataWithFileHandle:fileHandle
                                   metadataKey:MP42MetadataKeyTVDB
                                     iTunesKey:"TVDB"];
+    return YES;
 }
 
 #pragma mark - NSSecureCoding
@@ -1485,12 +2042,16 @@
     return YES;
 }
 
-#define MP42METADATA_CODER_VERSION 6
+#define MP42METADATA_CODER_VERSION 8
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
     [coder encodeInt:MP42METADATA_CODER_VERSION forKey:@"MP42TagEncodeVersion"];
     [coder encodeObject:_itemsArray forKey:@"MP42Items"];
+    [coder encodeObject:_freeformItems forKey:@"MP42FreeformItems"];
+    [coder encodeObject:_freeformKeys forKey:@"MP42FreeformKeys"];
+    [coder encodeObject:_movieInfo forKey:@"MP42MovieInfo"];
+    [coder encodeObject:_qtSourceAtoms forKey:@"MP42QTSourceAtoms"];
     [coder encodeBool:_artworkEdited forKey:@"MP42ArtworkEdited"];
     [coder encodeBool:_edited forKey:@"MP42Edited"];
 }
@@ -1509,6 +2070,14 @@
     _itemsArray = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSMutableArray class], [MP42MetadataItem class], nil]
                                               forKey:@"MP42Items"];
 
+    if (version >= 7) {
+        _freeformItems = [decoder decodeObjectOfClasses:[NSSet setWithObjects:NSArray.class, MP42FreeformItem.class, nil] forKey:@"MP42FreeformItems"] ?: @[];
+        _freeformKeys = [[decoder decodeObjectOfClasses:[NSSet setWithObjects:NSSet.class, NSArray.class, NSString.class, NSNull.class, nil] forKey:@"MP42FreeformKeys"] mutableCopy] ?: [NSMutableSet set];
+        _movieInfo = [decoder decodeObjectOfClasses:[NSSet setWithObjects:NSDictionary.class, NSArray.class, NSString.class, NSNumber.class, NSData.class, NSDate.class, nil] forKey:@"MP42MovieInfo"];
+    }
+    if (version >= 8) {
+        _qtSourceAtoms = [decoder decodeObjectOfClasses:[NSSet setWithObjects:NSDictionary.class, NSArray.class, NSString.class, NSData.class, nil] forKey:@"MP42QTSourceAtoms"];
+    }
     _artworkEdited = [decoder decodeBoolForKey:@"MP42ArtworkEdited"];
     _edited = [decoder decodeBoolForKey:@"MP42Edited"];
 

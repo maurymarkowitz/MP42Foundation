@@ -11,7 +11,12 @@ NS_ASSUME_NONNULL_BEGIN
 @interface MP42Metadata (Private)
 
 - (instancetype)initWithFileHandle:(MP42FileHandle)fileHandle;
-- (void)writeMetadataWithFileHandle:(MP42FileHandle)fileHandle;
+- (BOOL)writeMetadataWithFileHandle:(MP42FileHandle)fileHandle;
+
+- (void)readQuickTimeUserDataFromURL:(NSURL *)url;
+- (BOOL)writeQuickTimeUserDataToURL:(NSURL *)url error:(NSError * _Nullable __autoreleasing * _Nullable)error;
+
+- (void)mergeFreeformMetadata:(MP42Metadata *)metadata overwrite:(BOOL)overwrite;
 
 @end
 

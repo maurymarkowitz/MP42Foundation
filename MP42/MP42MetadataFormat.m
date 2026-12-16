@@ -62,6 +62,8 @@ NSString *localizedMetadataKeyName(NSString  *key)
                              MP42MetadataKeyScreenwriters: NSLocalizedStringFromTableInBundle(@"Screenwriters", @"Localizable", bundle, nil),
 
                              MP42MetadataKeyCopyright: NSLocalizedStringFromTableInBundle(@"Copyright", @"Localizable", bundle, nil),
+                             MP42MetadataKeyOriginalSource: NSLocalizedStringFromTableInBundle(@"Original Source", @"Localizable", bundle, nil),
+                             MP42MetadataKeyOriginalFormat: NSLocalizedStringFromTableInBundle(@"Original Format", @"Localizable", bundle, nil),
                              MP42MetadataKeyEncodingTool: NSLocalizedStringFromTableInBundle(@"Encoding Tool", @"Localizable", bundle, nil),
                              MP42MetadataKeyEncodedBy: NSLocalizedStringFromTableInBundle(@"Encoded By", @"Localizable", bundle, nil),
 
@@ -151,6 +153,9 @@ NSString *const MP42MetadataKeySongDescription = @"Song Description";
 NSString *const MP42MetadataKeyRating = @"Rating";
 NSString *const MP42MetadataKeyRatingAnnotation = @"Rating Annotation";
 NSString *const MP42MetadataKeyContentRating = @"Content Rating";
+
+NSString *const MP42MetadataKeyOriginalSource = @"Original Source";
+NSString *const MP42MetadataKeyOriginalFormat = @"Original Format";
 
 NSString *const MP42MetadataKeyEncodedBy = @"Encoded By";
 NSString *const MP42MetadataKeyEncodingTool = @"Encoding Tool";

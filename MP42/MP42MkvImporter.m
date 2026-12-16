@@ -16,6 +16,8 @@
 #import "MatroskaParser.h"
 #import "MatroskaFile.h"
 #include "avutil.h"
+#include <errno.h>
+#include <limits.h>
 
 #import "MP42PrivateUtilities.h"
 #import "MP42FormatUtilites.h"
@@ -163,12 +165,7 @@ MP42_OBJC_DIRECT_MEMBERS
                 MP42MasteringDisplayMetadata mastering;
                 bzero(&mastering, sizeof(MP42MasteringDisplayMetadata));
 
-                if (mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityX &&
-                    mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityY &&
-                    mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryGChromaticityX &&
-                    mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryGChromaticityY &&
-                    mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryBChromaticityX &&
-                    mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryBChromaticityY) {
+                if ((mkvTrack->AV.Video.Colour.MasteringMetadata.Present & 0xff) == 0xff) {
                     mastering.display_primaries[0][0] = mp42_d2q(mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityX, INT_MAX);
                     mastering.display_primaries[0][1] = mp42_d2q(mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityY, INT_MAX);
                     mastering.display_primaries[1][0] = mp42_d2q(mkvTrack->AV.Video.Colour.MasteringMetadata.PrimaryGChromaticityX, INT_MAX);
@@ -180,7 +177,7 @@ MP42_OBJC_DIRECT_MEMBERS
                     mastering.has_primaries = 1;
                 }
 
-                if (mkvTrack->AV.Video.Colour.MasteringMetadata.LuminanceMin && mkvTrack->AV.Video.Colour.MasteringMetadata.LuminanceMax) {
+                if ((mkvTrack->AV.Video.Colour.MasteringMetadata.Present & 0x300) == 0x300) {
                     mastering.min_luminance = mp42_d2q(mkvTrack->AV.Video.Colour.MasteringMetadata.LuminanceMin, INT_MAX);
                     mastering.max_luminance = mp42_d2q(mkvTrack->AV.Video.Colour.MasteringMetadata.LuminanceMax, INT_MAX);
                     mastering.has_luminance = 1;
@@ -190,7 +187,7 @@ MP42_OBJC_DIRECT_MEMBERS
                     videoTrack.mastering = mastering;
                 }
 
-                if (mkvTrack->AV.Video.Colour.MaxCLL && mkvTrack->AV.Video.Colour.MaxFALL)
+                if (mkvTrack->AV.Video.Colour.MaxCLL || mkvTrack->AV.Video.Colour.MaxFALL)
                 {
                     MP42ContentLightMetadata coll;
                     coll.MaxCLL = mkvTrack->AV.Video.Colour.MaxCLL;
@@ -238,11 +235,7 @@ MP42_OBJC_DIRECT_MEMBERS
 				audioTrack.sourceId = i;
 				[self streamExtensionTypeForAudioTrack:audioTrack mkvTrack:mkvTrack];		//ec3ExtensionType & complexityIndex will be populated here!
 
-                for (MP42Track *track in self.tracks) {
-                    if ([track isMemberOfClass:[MP42AudioTrack class]]) {
-                        newTrack.enabled = NO;
-                    }
-                }
+
 
                 newTrack = audioTrack;
             }
@@ -253,16 +246,29 @@ MP42_OBJC_DIRECT_MEMBERS
                 subtitlesTrack.alternateGroup = 2;
                 subtitlesTrack.allSamplesAreForced = mkvTrack->Forced;
 
-                for (MP42Track *track in self.tracks) {
-                    if ([track isMemberOfClass:[MP42SubtitleTrack class]]) {
-                        newTrack.enabled = NO;
-                    }
-                }
+
 
                 newTrack = subtitlesTrack;
             }
 
             if (newTrack) {
+                newTrack.enabled = mkvTrack->Enabled;
+                NSMutableSet<NSString *> *characteristics = [NSMutableSet set];
+                [characteristics addObject:mkvTrack->Enabled ? @"com.moover.matroska.enabled.yes" : @"com.moover.matroska.enabled.no"];
+                [characteristics addObject:mkvTrack->Default ? @"com.moover.matroska.default.yes" : @"com.moover.matroska.default.no"];
+                if (mkvTrack->Type == TT_SUB && mkvTrack->Forced) { [characteristics addObject:@"public.subtitles.forced-only"]; }
+                if (mkvTrack->HearingImpaired) {
+                    [characteristics addObject:@"com.moover.matroska.hearing-impaired"];
+                    if (mkvTrack->Type == TT_SUB) { [characteristics addObject:@"public.accessibility.transcribes-spoken-dialog"]; }
+                }
+                if (mkvTrack->VisualImpaired) {
+                    [characteristics addObject:@"com.moover.matroska.visual-impaired"];
+                    if (mkvTrack->Type == TT_AUDIO) { [characteristics addObject:@"public.accessibility.describes-video"]; }
+                }
+                if (mkvTrack->TextDescriptions) { [characteristics addObject:@"com.moover.matroska.text-descriptions"]; }
+                if (mkvTrack->Original) { [characteristics addObject:@"public.original-content"]; }
+                if (mkvTrack->Commentary) { [characteristics addObject:@"com.moover.matroska.commentary"]; }
+                newTrack.mediaCharacteristicTags = characteristics;
                 newTrack.format = CodecIDToFourCC(mkvTrack);
 
                 if ([newTrack isKindOfClass:[MP42VideoTrack class]] && ((MP42VideoTrack *)newTrack).dolbyVision.profile == 5) {
@@ -313,6 +319,22 @@ MP42_OBJC_DIRECT_MEMBERS
             }
         }
 
+        // MP4 selects one enabled track per alternate group. Prefer an enabled
+        // Matroska default/forced track; retain source selection flags separately.
+        for (NSNumber *type in @[@(kMP42MediaType_Audio), @(kMP42MediaType_Subtitle)]) {
+            MP42Track *first = nil, *preferred = nil;
+            for (MP42Track *track in self.tracks) {
+                if (track.mediaType != type.unsignedIntValue || !track.enabled) { continue; }
+                if (!first) { first = track; }
+                if (!preferred && ([track.mediaCharacteristicTags containsObject:@"com.moover.matroska.default.yes"] ||
+                    [track.mediaCharacteristicTags containsObject:@"public.subtitles.forced-only"])) { preferred = track; }
+            }
+            MP42Track *selected = preferred ?: (type.unsignedIntValue == kMP42MediaType_Audio ? first : nil);
+            for (MP42Track *track in self.tracks) {
+                if (track.mediaType == type.unsignedIntValue) { track.enabled = track == selected; }
+            }
+        }
+
         Chapter *chapters;
         unsigned count;
         mkv_GetChapters(_matroskaFile, &chapters, &count);
@@ -343,7 +365,12 @@ MP42_OBJC_DIRECT_MEMBERS
             [self addTrack:newTrack];
         }
 
-        [self.metadata mergeMetadata:[self readMatroskaMetadata] overwrite:true];
+        MP42Metadata *sourceMetadata = [self readMatroskaMetadata];
+        if (!sourceMetadata) {
+            if (outError) { *outError = MP42Error(@"The Matroska metadata could not be imported.", @"The source tags could not be preserved or exceed the 16 MiB metadata limit.", 100); }
+            return nil;
+        }
+        [self.metadata mergeMetadata:sourceMetadata overwrite:true];
     }
 
     return self;
@@ -371,6 +398,137 @@ MP42_OBJC_DIRECT_MEMBERS
                                                                  dataType:MP42MetadataItemDataTypeUnspecified
                                                       extendedLanguageTag:nil];
     [metadata addMetadataItem:item];
+}
+
+// Prefer the item itself over its series/season, then its default/preferred language.
+- (NSArray<NSDictionary *> *)preferredTagRecords:(NSArray<NSDictionary *> *)records {
+    if (!records.count) { return @[]; }
+    NSInteger best = 0;
+    for (NSDictionary *record in records) {
+        NSInteger level = [record[@"level"] integerValue];
+        NSInteger rank = level == MOVIE ? 3 : (level == SEASON ? 2 : 1);
+        best = MAX(best, rank);
+    }
+    NSMutableArray *selected = [NSMutableArray array];
+    for (NSDictionary *record in records) {
+        NSInteger level = [record[@"level"] integerValue];
+        NSInteger rank = level == MOVIE ? 3 : (level == SEASON ? 2 : 1);
+        if (rank == best) { [selected addObject:record]; }
+    }
+    if ([selected indexOfObjectPassingTest:^BOOL(NSDictionary *record, NSUInteger index, BOOL *stop) { return [record[@"default"] boolValue]; }] != NSNotFound) {
+        [selected filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *record, NSDictionary *bindings) { return [record[@"default"] boolValue]; }]];
+    }
+    NSString *language = nil;
+    for (NSString *preferred in NSLocale.preferredLanguages) {
+        NSString *base = [[preferred componentsSeparatedByString:@"-"] firstObject];
+        for (NSDictionary *record in selected) {
+            NSString *tag = [MP42Languages.defaultManager extendedTagForISO_639_2:record[@"language"]];
+            if ([[[tag componentsSeparatedByString:@"-"] firstObject] isEqualToString:base]) { language = record[@"language"]; break; }
+        }
+        if (language) { break; }
+    }
+    if (!language) {
+        language = [selected indexOfObjectPassingTest:^BOOL(NSDictionary *record, NSUInteger index, BOOL *stop) { return [record[@"language"] isEqualToString:@"und"]; }] != NSNotFound ? @"und" : selected.firstObject[@"language"];
+    }
+    return [selected filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *record, NSDictionary *bindings) { return [record[@"language"] isEqualToString:language]; }]];
+}
+
+- (NSArray<NSString *> *)valuesFromTagRecords:(NSArray<NSDictionary *> *)records {
+    NSMutableArray *values = [NSMutableArray array];
+    for (NSDictionary *record in [self preferredTagRecords:records]) {
+        NSString *value = record[@"value"];
+        if (![values containsObject:value]) { [values addObject:value]; }
+    }
+    return values;
+}
+
+- (NSString *)positiveTagNumber:(NSString *)text {
+    if (!text.length || [text rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) { return nil; }
+    // IDs are ASCII decimal, and must fit the app's signed integer representation.
+    if ([text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location != NSNotFound) { return nil; }
+    errno = 0;
+    unsigned long long value = strtoull(text.UTF8String, NULL, 10);
+    if (errno || !value || value > LLONG_MAX) { return nil; }
+    return [NSString stringWithFormat:@"%llu", value];
+}
+
+- (NSArray<NSString *> *)identifierValues:(NSArray<NSDictionary *> *)records {
+    // Identifiers are not translated text. Conflicts at the same scope must not
+    // disappear merely because one value has the preferred language.
+    NSInteger level = [records indexOfObjectPassingTest:^BOOL(NSDictionary *record, NSUInteger index, BOOL *stop) { return [record[@"level"] integerValue] == MOVIE; }] != NSNotFound ? MOVIE : COLLECTION;
+    NSMutableArray *values = [NSMutableArray array];
+    for (NSDictionary *record in records) {
+        if ([record[@"level"] integerValue] == level && ![values containsObject:record[@"value"]]) { [values addObject:record[@"value"]]; }
+    }
+    return values;
+}
+
+- (void)importIdentifiers:(NSArray<NSDictionary *> *)records metadata:(MP42Metadata *)metadata {
+    NSMutableArray *imdb = [NSMutableArray array];
+    NSMutableArray *tmdb = [NSMutableArray array];
+    NSMutableArray *series = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *scoped = [NSMutableDictionary dictionary];
+    for (NSDictionary *record in records) {
+        if (![record[@"global"] boolValue]) { continue; }
+        NSInteger level = [record[@"level"] integerValue];
+        if (level != MOVIE && level != COLLECTION) { continue; }
+        NSString *name = record[@"normalizedName"];
+        NSString *value = [record[@"value"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSMutableDictionary *normalized = [record mutableCopy];
+        if ([name isEqualToString:@"IMDB"] || [name isEqualToString:@"IMDB_ID"]) {
+            NSString *number = [self positiveTagNumber:value];
+            if (number) { value = [@"tt" stringByAppendingString:[[@"" stringByPaddingToLength:MAX((NSInteger)0, 7 - (NSInteger)number.length) withString:@"0" startingAtIndex:0] stringByAppendingString:number]]; }
+            NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"^tt[0-9]{7,}$" options:NSRegularExpressionCaseInsensitive error:NULL];
+            if ([pattern numberOfMatchesInString:value options:0 range:NSMakeRange(0, value.length)]) {
+                normalized[@"value"] = value.lowercaseString; [imdb addObject:normalized];
+            }
+        } else if ([name isEqualToString:@"TMDB"] || [name isEqualToString:@"TMDB_ID"]) {
+            NSArray *parts = [value.lowercaseString componentsSeparatedByString:@"/"];
+            if (parts.count == 2 && ([@"movie" isEqualToString:parts[0]] || [@"tv" isEqualToString:parts[0]])) {
+                NSString *number = [self positiveTagNumber:parts[1]];
+                if (number) { normalized[@"value"] = [NSString stringWithFormat:@"%@/%@", parts[0], number]; [tmdb addObject:normalized]; }
+            }
+        } else if ([name isEqualToString:@"TVDB2"]) {
+            NSArray *parts = [value.lowercaseString componentsSeparatedByString:@"/"];
+            NSDictionary *keys = @{@"series": @"TVDB_SERIES_ID", @"episodes": @"TVDB_EPISODE_ID", @"movies": @"TVDB_MOVIE_ID"};
+            NSString *number = parts.count == 2 ? [self positiveTagNumber:parts[1]] : nil;
+            NSString *key = parts.count == 2 ? keys[parts[0]] : nil;
+            if (number && key) {
+                if (!scoped[key]) { scoped[key] = [NSMutableArray array]; }
+                [scoped[key] addObject:number];
+                if ([parts[0] isEqualToString:@"series"]) { normalized[@"value"] = number; [series addObject:normalized]; }
+            }
+        } else if ([name isEqualToString:@"TVDB"] || [name isEqualToString:@"TVDB_ID"]) {
+            NSString *number = [self positiveTagNumber:value];
+            if (number) {
+                NSString *key = level == COLLECTION ? @"TVDB_SERIES_ID" : @"TVDB_ID";
+                if (!scoped[key]) { scoped[key] = [NSMutableArray array]; }
+                [scoped[key] addObject:number];
+                if (level == COLLECTION) { normalized[@"value"] = number; [series addObject:normalized]; }
+            }
+        }
+    }
+    NSArray *imdbValues = [self identifierValues:imdb];
+    if (imdbValues.count == 1) { [self addMetadataItem:imdbValues.firstObject identifier:MP42MetadataKeyIMDB metadata:metadata]; }
+    BOOL television = [metadata metadataItemsFilteredByIdentifier:MP42MetadataKeyTVShow].count || [metadata metadataItemsFilteredByIdentifier:MP42MetadataKeyTVSeason].count;
+    if (television) {
+        [tmdb filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *record, NSDictionary *bindings) { return [record[@"value"] hasPrefix:@"tv/"]; }]];
+    }
+    NSArray *tmdbValues = [self identifierValues:tmdb];
+    if (tmdbValues.count == 1) {
+        NSArray *parts = [tmdbValues.firstObject componentsSeparatedByString:@"/"];
+        [self addMetadataItem:parts[1] identifier:MP42MetadataKeyTMDB metadata:metadata];
+        [self addMetadataItem:[parts[0] isEqualToString:@"tv"] ? @10 : @9 identifier:MP42MetadataKeyMediaKind metadata:metadata];
+        [metadata setFreeformValues:@[[[MP42FreeformValue alloc] initWithString:parts[0]]] forNamespace:@"com.moover" name:@"TMDB_MEDIA_TYPE"];
+    }
+    NSMutableArray *seriesValues = [NSMutableArray array];
+    for (NSDictionary *record in series) { if (![seriesValues containsObject:record[@"value"]]) { [seriesValues addObject:record[@"value"]]; } }
+    if (seriesValues.count == 1) { [self addMetadataItem:seriesValues.firstObject identifier:MP42MetadataKeyTVDB metadata:metadata]; }
+    for (NSString *key in scoped) {
+        NSMutableArray *values = [NSMutableArray array];
+        for (NSString *value in scoped[key]) { [values addObject:[[MP42FreeformValue alloc] initWithString:value]]; }
+        [metadata setFreeformValues:values forNamespace:@"com.moover" name:key];
+    }
 }
 
 - (MP42Metadata *)readMatroskaMetadata
@@ -404,7 +562,7 @@ MP42_OBJC_DIRECT_MEMBERS
         @"DESCRIPTION":   MP42MetadataKeyDescription,
         @"SYNOPSIS":      MP42MetadataKeyLongDescription,
 
-        @"DIRECTOR_OF_PHOTOGRAPHY": MP42MetadataKeyArtDirector,
+        @"ART_DIRECTOR":          MP42MetadataKeyArtDirector,
         @"COMPOSER":                MP42MetadataKeyComposer,
         @"ARRANGER":                MP42MetadataKeyArranger,
         @"WRITTEN_BY":              MP42MetadataKeyAuthor,
@@ -421,6 +579,14 @@ MP42_OBJC_DIRECT_MEMBERS
         @"SCREENPLAY_BY":      MP42MetadataKeyScreenwriters,
 
         @"ENCODER":       MP42MetadataKeyEncodingTool,
+        @"ENCODED_BY":    MP42MetadataKeyEncodedBy,
+        @"ALBUM_ARTIST":  MP42MetadataKeyAlbumArtist,
+        @"PERFORMER":     MP42MetadataKeyPerformer,
+        @"ORIGINAL_ARTIST": MP42MetadataKeyOriginalArtist,
+        @"ACTOR":         MP42MetadataKeyCast,
+        @"ORIGINAL_MEDIA_TYPE": MP42MetadataKeyOriginalSource,
+        @"SOURCE":        MP42MetadataKeyOriginalSource,
+        @"ORIGINAL_FORMAT": MP42MetadataKeyOriginalFormat,
     };
 
     NSDictionary<NSString *, NSString *> *collectionMap = @{
@@ -442,77 +608,153 @@ MP42_OBJC_DIRECT_MEMBERS
 
     mkv_GetTags(_matroskaFile, &tag_groups, &count);
 
-    char *total_parts = NULL;
-    char *part_number = NULL;
-
-    for (unsigned int xi = 0; xi < count; xi++) {
-        Tag *tags = &tag_groups[xi];
-
-        ulonglong UID = 0;
-        NSDictionary<NSString *, NSString *> *map = simpleMap;
-
-        if (tags->nTargetsSize) {
-            struct Target *target = &tags->Targets[0];
-
-            if (target->Type != TARGET_TYPE_VALUE) {
-                continue;
-            }
-
-            UID = target->UID;
-
-            if (UID == CHAPTER ||
-                UID == SCENE   ||
-                UID == SHOT) {
-                continue;
-            }
-
-            if (UID == COLLECTION) {
-                map = collectionMap;
-            } else if (UID == SEASON) {
-                map = seasonMap;
-            }
+    // Keep complete Tag payloads, not just the parser's flat text view. These
+    // include nested/binary/IETF-language fields that the current C API omits.
+    NSMutableArray<MP42FreeformValue *> *originalTags = [NSMutableArray array];
+    NSFileHandle *tagFile = [NSFileHandle fileHandleForReadingFromURL:self.fileURL error:NULL];
+    if (count && !tagFile) { return nil; }
+    @try {
+        uint64_t totalBytes = 0;
+        for (unsigned int index = 0; index < count; index++) {
+            Tag *tag = &tag_groups[index];
+            if (tag->RawSize > 16 * 1024 * 1024 - totalBytes) { return nil; }
+            totalBytes += tag->RawSize;
+            [tagFile seekToFileOffset:tag->RawPosition];
+            NSData *data = [tagFile readDataOfLength:(NSUInteger)tag->RawSize];
+            if (data.length != tag->RawSize) { return nil; }
+            [originalTags addObject:[[MP42FreeformValue alloc] initWithData:data typeCode:0 typeSetIdentifier:0 locale:0]];
         }
+    } @catch (NSException *exception) { return nil; }
+    @finally { [tagFile closeFile]; }
+    if (originalTags.count) { [metadata setFreeformValues:originalTags forNamespace:@"com.moover" name:@"MKV_TAGS_EBML"]; }
 
-        for (unsigned int yi = 0; yi < tags->nSimpleTags; yi++) {
-            struct SimpleTag *tag = &tags->SimpleTags[yi];
-
-            if (tag->Name) {
-                NSString *simpleTagKey = @(tag->Name);
-                NSString *key = map[simpleTagKey];
-
-                if (key && tag->Value) {
-                    [self addMetadataItem:@(tag->Value)
-                               identifier:key
-                                 metadata:metadata];
-                } else if (UID == SEASON &&
-                           [simpleTagKey isEqualToString:@"TOTAL_PARTS"]) {
-                    total_parts = tag->Value;
-                } else if ([simpleTagKey isEqualToString:@"PART_NUMBER"]) {
-                    part_number = tag->Value;
-                }
+    NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *mapped = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *custom = [NSMutableDictionary dictionary];
+    NSDictionary *customNames = @{
+        @"ORIGINAL_FILENAME": @"ORIGINAL_FILENAME", @"ORIGINAL_HASH": @"ORIGINAL_HASH", @"ENCODER_SETTINGS": @"ENCODER_SETTINGS",
+        @"EDITION": @"EDITION", @"RELEASE_GROUP": @"RELEASE_GROUP", @"PROVIDER": @"PROVIDER",
+        @"RELEASE_REVISION": @"RELEASE_REVISION", @"RELEASE_STATUS": @"RELEASE_STATUS",
+        @"REMUX": @"REMUX", @"HARDCODED_SUBTITLES": @"HARDCODED_SUBTITLES",
+        @"DIRECTOR_OF_PHOTOGRAPHY": @"DIRECTOR_OF_PHOTOGRAPHY"
+    };
+    NSMutableArray *partRecords = [NSMutableArray array];
+    NSMutableArray *totalRecords = [NSMutableArray array];
+    for (unsigned int group = 0; group < count; group++) {
+        Tag *tags = &tag_groups[group];
+        NSMutableArray *targets = [NSMutableArray array];
+        BOOL global = YES;
+        NSInteger level = MOVIE;
+        BOOL hasLevel = NO;
+        for (unsigned int index = 0; index < tags->nTargets; index++) {
+            struct Target *target = &tags->Targets[index];
+            [targets addObject:@{@"type": @(target->Type), @"uid": [NSString stringWithFormat:@"%llu", target->UID]}];
+            if (target->Type == TARGET_TYPE_VALUE) {
+                if (hasLevel && level != target->UID) { global = NO; }
+                level = target->UID; hasLevel = YES;
+            } else { global = NO; }
+        }
+        NSDictionary *map = level == COLLECTION ? collectionMap : (level == SEASON ? seasonMap : simpleMap);
+        for (unsigned int index = 0; index < tags->nSimpleTags; index++) {
+            struct SimpleTag *tag = &tags->SimpleTags[index];
+            if (!tag->Name || !tag->Value) { continue; }
+            NSString *name = @(tag->Name);
+            NSString *normalized = name.uppercaseString;
+            if ([normalized hasPrefix:@"_"]) { normalized = [normalized substringFromIndex:1]; }
+            NSString *language = tag->Language[0] ? @(tag->Language) : @"und";
+            NSDictionary *record = @{@"name": name, @"normalizedName": normalized, @"value": @(tag->Value),
+                                     @"language": language, @"default": @(tag->Default), @"targets": targets,
+                                     @"level": @(level), @"global": @(global), @"group": @(group)};
+            [records addObject:record];
+            if (!global || (level != MOVIE && level != COLLECTION && level != SEASON)) { continue; }
+            NSString *key = map[normalized];
+            if (key) {
+                if (!mapped[key]) { mapped[key] = [NSMutableArray array]; }
+                [mapped[key] addObject:record];
             }
+            if (level == MOVIE && customNames[normalized]) {
+                NSString *customKey = customNames[normalized];
+                if (!custom[customKey]) { custom[customKey] = [NSMutableArray array]; }
+                [custom[customKey] addObject:record];
+            }
+            if (level == MOVIE && [normalized isEqualToString:@"PART_NUMBER"]) { [partRecords addObject:record]; }
+            if (level == SEASON && [normalized isEqualToString:@"TOTAL_PARTS"]) { [totalRecords addObject:record]; }
         }
     }
+    BOOL television = NO;
+    for (NSDictionary *record in records) {
+        if (![record[@"global"] boolValue]) { continue; }
+        NSString *name = record[@"normalizedName"];
+        NSString *value = [record[@"value"] lowercaseString];
+        if (([record[@"level"] integerValue] == SEASON && [name isEqualToString:@"PART_NUMBER"] && [self positiveTagNumber:value]) ||
+            ([record[@"level"] integerValue] == COLLECTION && ([name isEqualToString:@"TVDB"] || [name isEqualToString:@"TVDB_ID"]) && [self positiveTagNumber:value])) { television = YES; }
+        NSArray *parts = [value componentsSeparatedByString:@"/"];
+        if (parts.count == 2 && [self positiveTagNumber:parts[1]] &&
+            ((([name isEqualToString:@"TMDB"] || [name isEqualToString:@"TMDB_ID"]) && [parts[0] isEqualToString:@"tv"]) ||
+             ([name isEqualToString:@"TVDB2"] && ([@"series" isEqualToString:parts[0]] || [@"episodes" isEqualToString:parts[0]])))) { television = YES; }
+    }
+    if (!television) {
+        // A movie franchise collection is not automatically a television series.
+        if (mapped[MP42MetadataKeyTVShow]) { custom[@"COLLECTION_TITLE"] = mapped[MP42MetadataKeyTVShow]; }
+        if (mapped[MP42MetadataKeySeriesDescription]) { custom[@"COLLECTION_DESCRIPTION"] = mapped[MP42MetadataKeySeriesDescription]; }
+        [mapped removeObjectForKey:MP42MetadataKeyTVShow];
+        [mapped removeObjectForKey:MP42MetadataKeySeriesDescription];
+    }
+    NSSet *people = [NSSet setWithArray:@[MP42MetadataKeyCast, MP42MetadataKeyDirector, MP42MetadataKeyProducer, MP42MetadataKeyScreenwriters]];
+    for (NSString *key in mapped) {
+        NSArray *selected = [self preferredTagRecords:mapped[key]];
+        NSArray *values = [self valuesFromTagRecords:selected];
+        if (!values.count) { continue; }
+        if ([key isEqualToString:MP42MetadataKeyOriginalSource] && values.count > 1) { custom[@"SOURCE"] = [mapped[key] mutableCopy]; continue; }
+        NSString *language = [MP42Languages.defaultManager extendedTagForISO_639_2:selected.firstObject[@"language"]];
+        MP42MetadataItemDataType type = [people containsObject:key] ? MP42MetadataItemDataTypeStringArray : MP42MetadataItemDataTypeUnspecified;
+        id value = [people containsObject:key] ? values : values.firstObject;
+        if ([key isEqualToString:MP42MetadataKeyTVSeason]) {
+            value = [self positiveTagNumber:value];
+            if (!value || [value longLongValue] > UINT32_MAX) { continue; }
+        }
+        [metadata addMetadataItem:[MP42MetadataItem metadataItemWithIdentifier:key value:value dataType:type extendedLanguageTag:language]];
+    }
+    NSMutableDictionary *provenance = [NSMutableDictionary dictionary];
+    for (NSString *key in custom) {
+        NSMutableArray *values = [NSMutableArray array];
+        for (NSString *value in [self valuesFromTagRecords:custom[key]]) { [values addObject:[[MP42FreeformValue alloc] initWithString:value]]; }
+        [metadata setFreeformValues:values forNamespace:@"com.moover" name:key];
+        provenance[key] = @"matroskaImporter";
+    }
+    [self importIdentifiers:records metadata:metadata];
+    if (records.count) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version": @1, @"tags": records} options:NSJSONWritingSortedKeys error:NULL];
+        if (json) { [metadata setFreeformValues:@[[[MP42FreeformValue alloc] initWithData:json typeCode:1 typeSetIdentifier:0 locale:0]] forNamespace:@"com.moover" name:@"MKV_TAGS"]; }
+    }
+    if (provenance.count) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:provenance options:NSJSONWritingSortedKeys error:NULL];
+        if (json) { [metadata setFreeformValues:@[[[MP42FreeformValue alloc] initWithData:json typeCode:1 typeSetIdentifier:0 locale:0]] forNamespace:@"com.moover" name:@"RELEASE_PROVENANCE"]; }
+    }
+    if (television) {
+        [self addMetadataItem:@10 identifier:MP42MetadataKeyMediaKind metadata:metadata];
+    }
+    NSString *part_number = [self positiveTagNumber:[self valuesFromTagRecords:partRecords].firstObject];
+    NSString *total_parts = [self positiveTagNumber:[self valuesFromTagRecords:totalRecords].firstObject];
+    if (part_number.longLongValue > UINT32_MAX) { part_number = nil; }
+    if (total_parts.longLongValue > UINT32_MAX) { total_parts = nil; }
 
     if (part_number) {
-        int track, total = 0;
+        uint32_t track, total = 0;
 
-        track = atoi(part_number);
+        track = part_number.intValue;
         if (total_parts) {
-            total = atoi(total_parts);
+            total = total_parts.intValue;
         }
 
-        [self addMetadataItem:@[@(track), @(total)]
-                   identifier:MP42MetadataKeyTrackNumber
-                     metadata:metadata];
+        if (track <= UINT16_MAX && total <= UINT16_MAX) {
+            [self addMetadataItem:@[@(track), @(total)] identifier:MP42MetadataKeyTrackNumber metadata:metadata];
+        }
+        if (television) { [self addMetadataItem:@(track) identifier:MP42MetadataKeyTVEpisodeNumber metadata:metadata]; }
 
-        [self addMetadataItem:@(track)
-                   identifier:MP42MetadataKeyTVEpisodeNumber
-                     metadata:metadata];
-
-        int season = [metadata metadataItemsFilteredByIdentifier:MP42MetadataKeyTVSeason].firstObject.numberValue.intValue;
-        if (season) {
-            [self addMetadataItem:[NSString stringWithFormat:@"%d%02d", season, track]
+        uint32_t season = [metadata metadataItemsFilteredByIdentifier:MP42MetadataKeyTVSeason].firstObject.numberValue.unsignedIntValue;
+        if (television && season) {
+            [self addMetadataItem:[NSString stringWithFormat:@"%u%02u", season, track]
                        identifier:MP42MetadataKeyTVEpisodeID
                          metadata:metadata];
         }

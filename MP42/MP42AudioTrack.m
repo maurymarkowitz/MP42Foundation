@@ -43,6 +43,12 @@ MP42_OBJC_DIRECT_MEMBERS
                             MPEG4AudioConfig c = {0};
                             analyze_ESDS(&c, pAacConfig, aacConfigLength);
                             _channels = c.channels;
+                            // Explicit AAC mono/stereo configuration has a defined
+                            // layout even without a separate chan atom. Do not guess
+                            // surround ordering or program-config-element layouts.
+                            if (c.chan_config == 1 || c.chan_config == 2) {
+                                if (c.channels == 1 || c.channels == 2) { _channelLayoutTag = getDefaultChannelLayout(c.channels); }
+                            }
                             free(pAacConfig);
                         }
                 }

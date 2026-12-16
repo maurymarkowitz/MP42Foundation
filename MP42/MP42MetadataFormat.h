@@ -49,6 +49,9 @@ extern NSString *const MP42MetadataKeyHDVideo;                  // Int
 extern NSString *const MP42MetadataKeyiTunesU;                  // Bool
 extern NSString *const MP42MetadataKeyPodcast;                  // Bool
 
+extern NSString *const MP42MetadataKeyOriginalSource;          // String, QuickTime udta/©src
+extern NSString *const MP42MetadataKeyOriginalFormat;          // String, QuickTime udta/©fmt
+
 // Encoding Metadata keys
 extern NSString *const MP42MetadataKeyEncodedBy;                // String
 extern NSString *const MP42MetadataKeyEncodingTool;             // String

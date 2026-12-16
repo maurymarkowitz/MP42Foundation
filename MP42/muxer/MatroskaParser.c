@@ -1252,33 +1252,43 @@ static void parseVideoColourInfo(MatroskaFile *mf,ulonglong toplen,struct TrackI
     case 0x55d0:
       FOREACH(mf,len)
         case 0x55d1:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 0;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityX = readFloat(mf,(unsigned)len);
           break;
         case 0x55d2:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 1;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryRChromaticityY = readFloat(mf,(unsigned)len);
           break;
         case 0x55d3:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 2;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryGChromaticityX = readFloat(mf,(unsigned)len);
           break;
         case 0x55d4:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 3;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryGChromaticityY = readFloat(mf,(unsigned)len);
           break;
         case 0x55d5:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 4;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryBChromaticityX = readFloat(mf,(unsigned)len);
           break;
         case 0x55d6:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 5;
           ti->AV.Video.Colour.MasteringMetadata.PrimaryBChromaticityY = readFloat(mf,(unsigned)len);
           break;
         case 0x55d7:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 6;
           ti->AV.Video.Colour.MasteringMetadata.WhitePointChromaticityX = readFloat(mf,(unsigned)len);
           break;
         case 0x55d8:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 7;
           ti->AV.Video.Colour.MasteringMetadata.WhitePointChromaticityY = readFloat(mf,(unsigned)len);
           break;
         case 0x55d9:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 8;
           ti->AV.Video.Colour.MasteringMetadata.LuminanceMax = readFloat(mf,(unsigned)len);
           break;
         case 0x55da:
+          ti->AV.Video.Colour.MasteringMetadata.Present |= 1u << 9;
           ti->AV.Video.Colour.MasteringMetadata.LuminanceMin = readFloat(mf,(unsigned)len);
           break;
       ENDFOR(mf);
@@ -1539,6 +1549,21 @@ static void parseTrackEntry(MatroskaFile *mf,ulonglong toplen) {
       break;
     case 0x55aa: // Forced
       t.Forced = readUInt(mf,(unsigned)len)!=0;
+      break;
+    case 0x55ab:
+      t.HearingImpaired = readUInt(mf,(unsigned)len)!=0;
+      break;
+    case 0x55ac:
+      t.VisualImpaired = readUInt(mf,(unsigned)len)!=0;
+      break;
+    case 0x55ad:
+      t.TextDescriptions = readUInt(mf,(unsigned)len)!=0;
+      break;
+    case 0x55ae:
+      t.Original = readUInt(mf,(unsigned)len)!=0;
+      break;
+    case 0x55af:
+      t.Commentary = readUInt(mf,(unsigned)len)!=0;
       break;
     case 0x9c: // Lacing
       t.Lacing = readUInt(mf,(unsigned)len)!=0;
@@ -2180,6 +2205,8 @@ static void parseTags(MatroskaFile *mf,ulonglong toplen) {
     case 0x7373: // Tag
       tag = AGET(mf,Tags);
       memset(tag,0,sizeof(*tag));
+      tag->RawPosition = filepos(mf);
+      tag->RawSize = len;
 
       FOREACH(mf,len)
         case 0x63c0: // Targets
@@ -2214,6 +2241,7 @@ static void parseTags(MatroskaFile *mf,ulonglong toplen) {
         case 0x67c8: // SimpleTag
           st = ASGET(mf,tag,SimpleTags);
           memset(st,0,sizeof(*st));
+          st->Default = 1; // Matroska TagDefault defaults to true.
 
           FOREACH(mf,len)
             case 0x45a3: // TagName

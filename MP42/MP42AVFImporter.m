@@ -11,6 +11,7 @@
 
 #import "MP42Languages.h"
 #import "MP42File.h"
+#import "MP42Metadata+Private.h"
 
 #import "MP42PrivateUtilities.h"
 #import "MP42FormatUtilites.h"
@@ -622,6 +623,25 @@ MP42_OBJC_DIRECT_MEMBERS
     return item;
 }
 
+// Recording/creation dates are not publication/release dates. Preserve the full
+// source spelling/time zone in a separate field instead of converting to yyyy-MM-dd.
+- (void)preserveCreationDates:(NSArray<AVMetadataItem *> *)items {
+    if ([self.metadata freeformItemsForNamespace:@"com.moover" name:@"CREATION_DATE"].count) { return; }
+    NSMutableArray<MP42FreeformValue *> *values = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (AVMetadataItem *item in items) {
+        NSString *text = item.stringValue;
+        if (!text && [item.value isKindOfClass:NSDate.class]) {
+            text = [[[NSISO8601DateFormatter alloc] init] stringFromDate:(NSDate *)item.value];
+        }
+        if (text && ![seen containsObject:text]) {
+            [seen addObject:text];
+            [values addObject:[[MP42FreeformValue alloc] initWithString:text]];
+        }
+    }
+    if (values.count) { [self.metadata setFreeformValues:values forNamespace:@"com.moover" name:@"CREATION_DATE"]; }
+}
+
 /**
  *  Converts the AVAsset metadata to the MP42Metadata format
  */
@@ -633,7 +653,7 @@ MP42_OBJC_DIRECT_MEMBERS
                                      MP42MetadataKeyDescription,    AVMetadataCommonKeyDescription,
                                      MP42MetadataKeyPublisher,      AVMetadataCommonKeyPublisher,
                                      //nil                          AVMetadataCommonKeyContributor,
-                                     MP42MetadataKeyReleaseDate,    AVMetadataCommonKeyCreationDate,
+                                     // Creation date is not a release date; use format-specific keys below.
                                      //nil,                         AVMetadataCommonKeyLastModifiedDate,
                                      MP42MetadataKeyUserGenre,      AVMetadataCommonKeyType,
                                      //nil,                         AVMetadataCommonKeyFormat,
@@ -644,7 +664,7 @@ MP42_OBJC_DIRECT_MEMBERS
                                      //nil                          AVMetadataCommonKeyLocation,
                                      MP42MetadataKeyCopyright,      AVMetadataCommonKeyCopyrights,
                                      MP42MetadataKeyAlbum,          AVMetadataCommonKeyAlbumName,
-                                     //nil,                         AVMetadataCommonKeyAuthor,
+                                     MP42MetadataKeyAuthor,         AVMetadataCommonKeyAuthor,
                                      //nil,                         AVMetadataCommonKeyArtwork
                                      MP42MetadataKeyArtist,         AVMetadataCommonKeyArtist,
                                      //nil,                         AVMetadataCommonKeyMake,
@@ -674,6 +694,20 @@ MP42_OBJC_DIRECT_MEMBERS
             MP42Image *image = [[MP42Image alloc] initWithImage:imageData];
             [self.metadata addMetadataItem:[self metadataItemWithValue:image identifier:MP42MetadataKeyCoverArt]];
         }
+    }
+
+    // AVFoundation's selected-key mapping does not expose unknown iTunes freeforms.
+    // Read those from the source container before its metadata is remuxed.
+    if ([@[@"mp4", @"m4v", @"m4a", @"m4b", @"m4r", @"mov", @"qt"] containsObject:self.fileURL.pathExtension.lowercaseString]) {
+        MP4FileHandle handle = MP4Read(self.fileURL.fileSystemRepresentation);
+        if (handle != MP4_INVALID_FILE_HANDLE) {
+            MP42Metadata *sourceMetadata = [[MP42Metadata alloc] initWithFileHandle:handle];
+            [self.metadata mergeFreeformMetadata:sourceMetadata overwrite:YES];
+            for (NSString *key in @[MP42MetadataKeyOriginalSource, MP42MetadataKeyOriginalFormat, MP42MetadataKeyAuthor]) {
+                [self.metadata addMetadataItems:[sourceMetadata metadataItemsFilteredByIdentifier:key]];
+            }
+            MP4Close(handle, 0);
+        } else { [self.metadata readQuickTimeUserDataFromURL:self.fileURL]; }
     }
 
     NSArray<NSString *> *availableMetadataFormats = [_localAsset availableMetadataFormats];
@@ -737,6 +771,7 @@ MP42_OBJC_DIRECT_MEMBERS
                                             MP42MetadataKeySortTVShow,          @"sosn",
                                             MP42MetadataKeyCategory,            @"catg",
                                             MP42MetadataKeyiTunesU,             @"itnu",
+                                            MP42MetadataKeyPodcast,             @"pcst",
                                             MP42MetadataKeyPurchasedDate,       @"purd",
                                             MP42MetadataKeyDirector,            AVMetadataiTunesMetadataKeyDirector,
                                             //AVMetadataiTunesMetadataKeyEQ,
@@ -801,11 +836,12 @@ MP42_OBJC_DIRECT_MEMBERS
     if ([availableMetadataFormats containsObject:AVMetadataFormatQuickTimeMetadata]) {
         NSArray<AVMetadataItem *> *quicktimeMetadata = [_localAsset metadataForFormat:AVMetadataFormatQuickTimeMetadata];
         
+        [self preserveCreationDates:[AVMetadataItem metadataItemsFromArray:quicktimeMetadata withKey:AVMetadataQuickTimeMetadataKeyCreationDate keySpace:AVMetadataKeySpaceQuickTimeMetadata]];
         NSDictionary *quicktimeMetadataDict = [NSDictionary dictionaryWithObjectsAndKeys:
-                                               MP42MetadataKeyArtist,           AVMetadataQuickTimeMetadataKeyAuthor,
+                                               MP42MetadataKeyAuthor,           AVMetadataQuickTimeMetadataKeyAuthor,
                                                MP42MetadataKeyUserComment,      AVMetadataQuickTimeMetadataKeyComment,
                                                MP42MetadataKeyCopyright,        AVMetadataQuickTimeMetadataKeyCopyright,
-                                               MP42MetadataKeyReleaseDate,      AVMetadataQuickTimeMetadataKeyCreationDate,
+
                                                MP42MetadataKeyDirector,         AVMetadataQuickTimeMetadataKeyDirector,
                                                MP42MetadataKeyName,             AVMetadataQuickTimeMetadataKeyDisplayName,
                                                MP42MetadataKeyDescription,      AVMetadataQuickTimeMetadataKeyInformation,
@@ -829,7 +865,7 @@ MP42_OBJC_DIRECT_MEMBERS
         
         for (NSString *qtKey in quicktimeMetadataDict.allKeys) {
             items = [AVMetadataItem metadataItemsFromArray:quicktimeMetadata withKey:qtKey keySpace:AVMetadataKeySpaceQuickTimeMetadata];
-            if (items.count) {
+            if (items.count && ![self.metadata metadataItemsFilteredByIdentifier:quicktimeMetadataDict[qtKey]].count) {
                 [self.metadata addMetadataItem:[self metadataItemWithValue:items.lastObject.value identifier:quicktimeMetadataDict[qtKey]]];
             }
         }
@@ -838,7 +874,10 @@ MP42_OBJC_DIRECT_MEMBERS
     if ([availableMetadataFormats containsObject:AVMetadataFormatQuickTimeUserData]) {
         NSArray<AVMetadataItem *> *quicktimeUserDataMetadata = [_localAsset metadataForFormat:AVMetadataFormatQuickTimeUserData];
         
+        [self preserveCreationDates:[AVMetadataItem metadataItemsFromArray:quicktimeUserDataMetadata withKey:AVMetadataQuickTimeUserDataKeyCreationDate keySpace:AVMetadataKeySpaceQuickTimeUserData]];
         NSDictionary *quicktimeUserDataMetadataDict = [NSDictionary dictionaryWithObjectsAndKeys:
+                                                       MP42MetadataKeyOriginalSource,       AVMetadataQuickTimeUserDataKeyOriginalSource,
+                                                       MP42MetadataKeyOriginalFormat,       AVMetadataQuickTimeUserDataKeyOriginalFormat,
                                                        MP42MetadataKeyAlbum,                AVMetadataQuickTimeUserDataKeyAlbum,
                                                        MP42MetadataKeyArranger,             AVMetadataQuickTimeUserDataKeyArranger,
                                                        MP42MetadataKeyArtist,               AVMetadataQuickTimeUserDataKeyArtist,
@@ -846,7 +885,7 @@ MP42_OBJC_DIRECT_MEMBERS
                                                        MP42MetadataKeyUserComment,          AVMetadataQuickTimeUserDataKeyComment,
                                                        MP42MetadataKeyComposer,             AVMetadataQuickTimeUserDataKeyComposer,
                                                        MP42MetadataKeyCopyright,            AVMetadataQuickTimeUserDataKeyCopyright,
-                                                       MP42MetadataKeyReleaseDate,          AVMetadataQuickTimeUserDataKeyCreationDate,
+
                                                        MP42MetadataKeyDescription,          AVMetadataQuickTimeUserDataKeyDescription,
                                                        MP42MetadataKeyDirector,             AVMetadataQuickTimeUserDataKeyDirector,
                                                        MP42MetadataKeyEncodedBy,            AVMetadataQuickTimeUserDataKeyEncodedBy,
@@ -864,7 +903,15 @@ MP42_OBJC_DIRECT_MEMBERS
         for (NSString *qtUserDataKey in quicktimeUserDataMetadataDict.allKeys) {
             items = [AVMetadataItem metadataItemsFromArray:quicktimeUserDataMetadata withKey:qtUserDataKey keySpace:AVMetadataKeySpaceQuickTimeUserData];
             if (items.count) {
-                [self.metadata addMetadataItem:[self metadataItemWithValue:items.lastObject.value identifier:quicktimeUserDataMetadataDict[qtUserDataKey]]];
+                NSString *key = quicktimeUserDataMetadataDict[qtUserDataKey];
+                if ([key isEqualToString:MP42MetadataKeyOriginalSource] || [key isEqualToString:MP42MetadataKeyOriginalFormat]) {
+                    // Prefer the raw reader's language-aware item when available.
+                    if (![self.metadata metadataItemsFilteredByIdentifier:key].count) {
+                        [self.metadata addMetadataItem:[MP42MetadataItem metadataItemWithIdentifier:key value:items.lastObject.value dataType:MP42MetadataItemDataTypeString extendedLanguageTag:items.lastObject.extendedLanguageTag]];
+                    }
+                } else if (![self.metadata metadataItemsFilteredByIdentifier:key].count) {
+                    [self.metadata addMetadataItem:[self metadataItemWithValue:items.lastObject.value identifier:key]];
+                }
             }
         }
     }

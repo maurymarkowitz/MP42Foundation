@@ -269,21 +269,29 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
  */
 - (void)reconnectReferences {
     for (MP42Track *ref in self.itracks) {
+        // Restoring on-disk references is part of reading, not a user edit.
+        BOOL wasEdited = ref.isEdited;
+        NSDictionary *previousUpdates = [ref.updatedProperty copy];
         if ([ref isMemberOfClass:[MP42AudioTrack class]]) {
             MP42AudioTrack *a = (MP42AudioTrack *)ref;
-            if (a.fallbackTrackId) {
-                a.fallbackTrack = [self trackWithTrackID:a.fallbackTrackId];
+            MP42Track *fallback = a.fallbackTrackId ? [self trackWithTrackID:a.fallbackTrackId] : nil;
+            MP42Track *follows = a.followsTrackId ? [self trackWithTrackID:a.followsTrackId] : nil;
+            if (fallback) {
+                a.fallbackTrack = fallback;
             }
-            if (a.followsTrackId) {
-                a.followsTrack = [self trackWithTrackID:a.followsTrackId];
+            if (follows) {
+                a.followsTrack = follows;
             }
         }
         if ([ref isMemberOfClass:[MP42SubtitleTrack class]]) {
             MP42SubtitleTrack *a = (MP42SubtitleTrack *)ref;
-            if (a.forcedTrackId) {
-                a.forcedTrack = [self trackWithTrackID:a.forcedTrackId];
+            MP42Track *forced = a.forcedTrackId ? [self trackWithTrackID:a.forcedTrackId] : nil;
+            if (forced) {
+                a.forcedTrack = forced;
             }
         }
+        ref.edited = wasEdited;
+        [ref.updatedProperty setDictionary:previousUpdates];
     }
 }
 
@@ -451,7 +459,11 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     NSAssert(![self.itracks containsObject:track], @"Unsupported operation: trying to add a track that is already present.");
 
     if (!(self.undo.isUndoing || self.undo.isRedoing)) {
-        track.sourceId = track.trackId;
+        // A copy of an already-imported track has no destination ID yet, but
+        // retains its original source ID. Preserve it when adding the copy.
+        if (track.trackId != 0) {
+            track.sourceId = track.trackId;
+        }
         track.trackId = 0;
         track.muxed = NO;
         track.edited = YES;
@@ -501,6 +513,14 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     [_tracksToBeDeleted removeObject:track];
 }
 
+- (void)restoreTrack:(MP42Track *)track atIndex:(NSUInteger)index {
+    [self addTrack:track];
+    NSUInteger lastIndex = self.itracks.count - 1;
+    if (index < lastIndex) {
+        [self moveTrackAtIndex:lastIndex toIndex:index];
+    }
+}
+
 - (void)removeTracks:(NSArray<MP42Track *> *)tracks {
     NSAssert(self.status != MP42StatusWriting, @"Unsupported operation: trying to remove a track while the file is open for writing");
 
@@ -537,8 +557,18 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
         }
     }
 
-    for (MP42Track *track in tracks) {
-        [(MP42File *)[self.undo prepareWithInvocationTarget:self] addTrack:track];
+    // Undo runs in reverse registration order. Restore tracks in ascending
+    // original position so removals of several tracks preserve their order.
+    NSArray<MP42Track *> *orderedTracks = [tracks sortedArrayUsingComparator:^NSComparisonResult(MP42Track *left, MP42Track *right) {
+        NSUInteger leftIndex = [self.itracks indexOfObjectIdenticalTo:left];
+        NSUInteger rightIndex = [self.itracks indexOfObjectIdenticalTo:right];
+        return leftIndex < rightIndex ? NSOrderedAscending : (leftIndex > rightIndex ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (MP42Track *track in orderedTracks.reverseObjectEnumerator) {
+        NSUInteger index = [self.itracks indexOfObjectIdenticalTo:track];
+        if (index != NSNotFound) {
+            [(MP42File *)[self.undo prepareWithInvocationTarget:self] restoreTrack:track atIndex:index];
+        }
     }
 
     [self.itracks removeObjectsInArray:tracks];
@@ -590,7 +620,15 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     }
 
     if (!enabled) {
-        tracks.firstObject.enabled = YES;
+        for (MP42Track *track in tracks) {
+            NSSet<NSString *> *tags = track.mediaCharacteristicTags;
+            if ([tags containsObject:@"com.moover.matroska.enabled.no"]) { continue; }
+            if (track.mediaType == kMP42MediaType_Subtitle &&
+                [tags containsObject:@"com.moover.matroska.default.no"] &&
+                ![tags containsObject:@"public.subtitles.forced-only"]) { continue; }
+            track.enabled = YES;
+            break;
+        }
     }
 }
 
@@ -1110,7 +1148,11 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     }
 
     // Update metadata
-    [self.metadata writeMetadataWithFileHandle:self.fileHandle];
+    if (![self.metadata writeMetadataWithFileHandle:self.fileHandle]) {
+        [self stopWriting];
+        if (outError) { *outError = MP42Error(@"The file could not be saved.", @"Freeform metadata could not be written.", 101); }
+        return NO;
+    }
 
     // Close the mp4 file handle
     if (![self stopWriting]) {
@@ -1122,6 +1164,8 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
         }
         return NO;
     }
+
+    if (![self.metadata writeQuickTimeUserDataToURL:self.URL error:outError]) { return NO; }
 
     // Generate previews images for chapters
     if ([options[MP42GenerateChaptersPreviewTrack] boolValue] && self.itracks.count) {
@@ -1383,6 +1427,24 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     [coder encodeBool:_hasFileRepresentation forKey:@"hasFileRepresentation"];
 
     [coder encodeObject:self.itracks forKey:@"tracks"];
+    // Track IDs are zero for prepared imports. Archive relationships by
+    // position so fallback links survive a queue or protected-save round trip.
+    NSMutableArray<NSNumber *> *fallbackIndexes = [NSMutableArray arrayWithCapacity:self.itracks.count];
+    NSMutableArray<NSNumber *> *followsIndexes = [NSMutableArray arrayWithCapacity:self.itracks.count];
+    NSMutableArray<NSNumber *> *forcedIndexes = [NSMutableArray arrayWithCapacity:self.itracks.count];
+    for (MP42Track *track in self.itracks) {
+        MP42AudioTrack *audio = [track isKindOfClass:[MP42AudioTrack class]] ? (MP42AudioTrack *)track : nil;
+        MP42SubtitleTrack *subtitle = [track isKindOfClass:[MP42SubtitleTrack class]] ? (MP42SubtitleTrack *)track : nil;
+        NSUInteger fallback = audio.fallbackTrack ? [self.itracks indexOfObjectIdenticalTo:audio.fallbackTrack] : NSNotFound;
+        NSUInteger follows = audio.followsTrack ? [self.itracks indexOfObjectIdenticalTo:audio.followsTrack] : NSNotFound;
+        NSUInteger forced = subtitle.forcedTrack ? [self.itracks indexOfObjectIdenticalTo:subtitle.forcedTrack] : NSNotFound;
+        [fallbackIndexes addObject:@(fallback == NSNotFound ? -1 : (NSInteger)fallback)];
+        [followsIndexes addObject:@(follows == NSNotFound ? -1 : (NSInteger)follows)];
+        [forcedIndexes addObject:@(forced == NSNotFound ? -1 : (NSInteger)forced)];
+    }
+    [coder encodeObject:fallbackIndexes forKey:@"MooverFallbackTrackIndexes"];
+    [coder encodeObject:followsIndexes forKey:@"MooverFollowsTrackIndexes"];
+    [coder encodeObject:forcedIndexes forKey:@"MooverForcedTrackIndexes"];
     [coder encodeObject:self.metadata forKey:@"metadata"];
 }
 
@@ -1420,6 +1482,57 @@ static void logCallback(MP4LogLevel loglevel, const char *fmt, va_list ap) {
     _tracks = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSMutableArray class], [MP42Track class], nil]
                                       forKey:@"tracks"];
     _metadata = [decoder decodeObjectOfClass:[MP42Metadata class] forKey:@"metadata"];
+
+    if ([decoder containsValueForKey:@"MooverFallbackTrackIndexes"]) {
+        NSArray<NSNumber *> *indexes = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSArray class], [NSNumber class], nil]
+                                                               forKey:@"MooverFallbackTrackIndexes"];
+        if (indexes.count == _tracks.count) {
+            for (NSUInteger i = 0; i < _tracks.count; i++) {
+                MP42Track *track = _tracks[i];
+                NSInteger target = indexes[i].integerValue;
+                if ([track isKindOfClass:[MP42AudioTrack class]] && target >= 0 && target < (NSInteger)_tracks.count) {
+                    BOOL wasEdited = track.isEdited;
+                    NSNumber *wasUpdated = track.updatedProperty[@"fallback"];
+                    ((MP42AudioTrack *)track).fallbackTrack = _tracks[(NSUInteger)target];
+                    track.edited = wasEdited;
+                    if (wasUpdated) {
+                        track.updatedProperty[@"fallback"] = wasUpdated;
+                    } else {
+                        [track.updatedProperty removeObjectForKey:@"fallback"];
+                    }
+                }
+            }
+        }
+    }
+
+    for (NSString *key in @[@"MooverFollowsTrackIndexes", @"MooverForcedTrackIndexes"]) {
+        if (![decoder containsValueForKey:key]) { continue; }
+        NSArray<NSNumber *> *indexes = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSArray class], [NSNumber class], nil]
+                                                               forKey:key];
+        if (indexes.count != _tracks.count) { continue; }
+        BOOL isFollows = [key isEqualToString:@"MooverFollowsTrackIndexes"];
+        NSString *propertyKey = isFollows ? @"follows" : @"forced";
+        for (NSUInteger i = 0; i < _tracks.count; i++) {
+            MP42Track *track = _tracks[i];
+            NSInteger target = indexes[i].integerValue;
+            BOOL validType = isFollows ? [track isKindOfClass:[MP42AudioTrack class]]
+                                       : [track isKindOfClass:[MP42SubtitleTrack class]];
+            if (!validType || target < 0 || target >= (NSInteger)_tracks.count) { continue; }
+            BOOL wasEdited = track.isEdited;
+            NSNumber *wasUpdated = track.updatedProperty[propertyKey];
+            if (isFollows) {
+                ((MP42AudioTrack *)track).followsTrack = _tracks[(NSUInteger)target];
+            } else {
+                ((MP42SubtitleTrack *)track).forcedTrack = _tracks[(NSUInteger)target];
+            }
+            track.edited = wasEdited;
+            if (wasUpdated) {
+                track.updatedProperty[propertyKey] = wasUpdated;
+            } else {
+                [track.updatedProperty removeObjectForKey:propertyKey];
+            }
+        }
+    }
 
     return self;
 }
