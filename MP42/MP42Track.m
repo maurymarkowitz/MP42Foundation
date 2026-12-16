@@ -509,8 +509,10 @@ typedef struct muxer_helper {
     
     _dataLength = [decoder decodeInt64ForKey:@"dataLength"];
 
-    _updatedProperty = [decoder decodeObjectOfClass:[NSMutableDictionary class] forKey:@"updatedProperty"];
-    _mediaCharacteristicTags = [decoder decodeObjectOfClass:[NSSet class] forKey:@"mediaCharacteristicTags"];
+    _updatedProperty = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSMutableDictionary class], [NSString class], [NSNumber class], nil]
+                                              forKey:@"updatedProperty"];
+    _mediaCharacteristicTags = [decoder decodeObjectOfClasses:[NSSet setWithObjects:[NSSet class], [NSString class], nil]
+                                                     forKey:@"mediaCharacteristicTags"];
 
     return self;
 }
